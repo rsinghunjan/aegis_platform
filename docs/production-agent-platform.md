@@ -1,10 +1,10 @@
 # Production agent and AI deployment
 
-The API and agent runtime intentionally fail closed when tenant identity or agent
-dispatch is not configured. When `AEGIS_ENV=production` (or
-`AEGIS_PRODUCTION=true`), startup also requires trusted principal resolution,
-tenant authorization, an execution dispatcher, development-provider fallbacks
-disabled, and PostgreSQL URLs for both the agent store and AI/vector store.
+> **Not production-ready:** The Compose configuration depends on runtime
+> changes that have been reverted. In particular, the API no longer routes
+> agent tasks to the worker's `aegis-agent` queue or enforces the production
+> startup checks described by the original deployment. Restore and validate
+> those capabilities before deploying this configuration.
 
 ## Single-server Docker Compose
 
@@ -25,7 +25,8 @@ Do not use the older `docker-compose.platform.yml` for this runtime.
    The environment file is ignored by Git but remains readable to the host and
    Docker administrators; use your host's secret management controls.
    Set database and broker TLS options and CA certificates for your services.
-4. Start and inspect the services:
+4. Once the runtime incompatibilities above are resolved, start and inspect the
+   services:
 
    ```bash
    docker compose --env-file .env.production -f docker-compose.production.yml up -d
@@ -41,26 +42,6 @@ HTTP health endpoint; monitor the worker and queue separately. The API's
 readiness endpoint alone does not prove that the worker, identity provider, or
 model provider can process requests. Follow the verification steps below.
 
-## Kubernetes and Helm
-
-Start from `helm/aegis-api/values.production.example.yaml`. It demonstrates a
-shared external secret reference for the database, model API key, Celery broker,
-and Celery result backend; it contains no credentials. Provision a secret named
-`aegis-runtime` through the cluster's secret manager integration with these keys:
-
-- `database-url`: PostgreSQL URL for a database with the `vector` extension
-- `llm-api-key`: API key for the configured OpenAI-compatible planner, chat, and
-  embedding provider
-- `celery-broker-url` and `celery-result-backend`: URLs for the production queue
-  and result backend
-
-Configure `OIDC_ISSUER`, `OIDC_JWKS_URI`, and `OIDC_AUDIENCE` for the trusted
-identity provider. Its signed access token must include a stable `sub` and the
-tenant claim named by `AEGIS_OIDC_TENANT_CLAIM` (default `tenant_id`); configure
-that claim to contain the tenant ID or an array of authorized tenant IDs. The
-chart enables a separate Celery worker deployment, sharing database, provider,
-and queue configuration with the API.
-
 The provider cost-rate settings
 (`AEGIS_LLM_INPUT_COST_PER_1K` and `AEGIS_LLM_OUTPUT_COST_PER_1K`) default to
 zero. Set both to the current model/provider rates to make persisted usage
@@ -70,7 +51,7 @@ cloud account as well.
 
 ## Verifying the deployment
 
-1. Confirm API and worker pods use the same release image, PostgreSQL URL,
+1. Confirm API and worker use the same release image, PostgreSQL URL,
    broker, and result backend. Verify the API is ready and the worker consumes
    the configured Celery queue.
 2. With valid and invalid OIDC tokens, verify tenant-scoped API requests are
@@ -95,7 +76,7 @@ cloud account as well.
    operator/signing secrets. Verify a signed promotion and audit artifact before
    enabling production promotion.
 
-The chart example uses placeholder identity endpoints and image coordinates;
+The Compose example uses placeholder identity endpoints and image coordinates;
 replace them for the deployment. CI and local container tests cannot verify
 external identity, provider, broker, object-store, monitoring, or signing
 credentials. Keep those as explicit environment-specific release gates.

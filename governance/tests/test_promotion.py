@@ -124,7 +124,7 @@ def test_governance_promotion_fails_closed_without_trusted_authorizer(monkeypatc
     assert response.json == {"error": "governance authorization is not configured"}
 
 
-def test_governance_routes_keep_promotion_and_run_listing(monkeypatch, session_factory):
+def test_governance_routes_block_promotion_but_allow_development_reads(monkeypatch, session_factory):
     run = make_run()
 
     class ApiMlflowClient(FakeMlflowClient):
@@ -137,6 +137,16 @@ def test_governance_routes_keep_promotion_and_run_listing(monkeypatch, session_f
     monkeypatch.setattr(api, "get_mlflow_client", lambda: ApiMlflowClient(run))
     monkeypatch.setattr(
         promotion, "get_promotion_sessionmaker", lambda: session_factory
+    )
+    evidence = {
+        "approval_id": "approval-42", "policy_version": "policy-v3",
+        "decision_evidence_sha256": "a" * 64, "artifact_sha256": "b" * 64,
+        "signature_verified": True,
+    }
+    promote_run(
+        "mlflow-run-1", client=ApiMlflowClient(run), model_name="fraud-detector",
+        actor="historic-operator", session_factory=session_factory,
+        governance_evidence=evidence,
     )
     monkeypatch.setitem(
         api.app.config,
@@ -169,16 +179,45 @@ def test_governance_routes_keep_promotion_and_run_listing(monkeypatch, session_f
 
     assert runs_response.status_code == 200
     assert runs_response.json[0]["run_id"] == "mlflow-run-1"
-    assert promotion_response.status_code == 200
-    assert promotion_response.json == {"ok": True, "run_id": "mlflow-run-1"}
+    assert promotion_response.status_code == 503
+    assert promotion_response.json == {"error": "legacy model promotion is disabled"}
     assert resolve_response.status_code == 200
     assert resolve_response.json["artifact_uri"] == "file:///models/model-1"
-    assert resolve_response.json["governance_evidence"] == {
-        "approval_id": "approval-42",
-        "policy_version": "policy-v3",
-        "decision_evidence_sha256": "a" * 64,
-        "artifact_sha256": "b" * 64,
-        "signature_verified": True,
-    }
+    assert resolve_response.json["governance_evidence"] == evidence
     with session_factory() as session:
-        assert session.query(AuditLog).one().actor == "trusted-operator"
+        assert session.query(AuditLog).one().actor == "historic-operator"
+        assert session.query(Job).count() == 1
+
+
+@pytest.mark.parametrize(("name", "value"), [
+    ("AEGIS_ENV", "production"), ("ENVIRONMENT", "prod"),
+    ("ENV", "production"), ("AEGIS_PRODUCTION", "true"),
+])
+def test_legacy_promotion_and_serving_references_are_disabled_in_production(
+    monkeypatch, session_factory, name, value
+):
+    for key in ("AEGIS_ENV", "ENVIRONMENT", "ENV", "AEGIS_PRODUCTION"):
+        monkeypatch.delenv(key, raising=False)
+    promote_run(
+        "mlflow-run-1", client=FakeMlflowClient(make_run()), model_name="fraud-detector",
+        session_factory=session_factory,
+    )
+    monkeypatch.setenv(name, value)
+    with pytest.raises(PromotionError, match="disabled in production"):
+        promote_run(
+            "other-run", client=FakeMlflowClient(make_run()),
+            session_factory=session_factory,
+        )
+    with pytest.raises(PromotionError, match="disabled in production"):
+        resolve_promoted_model("fraud-detector", session_factory=session_factory)
+    with pytest.raises(PromotionError, match="disabled in production"):
+        promotion.PersistedModelRegistry(session_factory).resolve("fraud-detector")
+    with session_factory() as session:
+        assert session.query(Job).count() == 1
+
+    monkeypatch.setattr(promotion, "get_promotion_sessionmaker", lambda: session_factory)
+    monkeypatch.setitem(api.app.config, "AEGIS_GOVERNANCE_AUTHORIZER", lambda _request, action, tenant: {
+        "actor_id": "operator", "action": action, "tenant_id": tenant,
+    })
+    response = api.app.test_client().get("/models/fraud-detector/promoted")
+    assert response.status_code == 503

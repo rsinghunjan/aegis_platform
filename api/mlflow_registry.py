@@ -15,6 +15,8 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from agentic.environment import is_production
+
 logger = logging.getLogger(__name__)
 
 _SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -45,6 +47,8 @@ def _sha256(path: str) -> str:
 
 
 def _register(model_name: str, version: str, artifact: str, signatures: list, extra: Dict[str, Any]) -> str:
+    if is_production():
+        raise RuntimeError("legacy model registration is disabled in production")
     if not _SAFE.match(model_name) or not _SAFE.match(version):
         raise ValueError("model name and version must be simple identifiers")
     root = Path(os.getenv("AEGIS_MODEL_REGISTRY_DIR", "model_registry/models")).resolve()
@@ -77,6 +81,8 @@ def promote_run_to_registry(
     expected_artifact_sha256: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Returns {run_id, artifact_local_path, signed_paths, registered, registry_path, model_name, version}."""
+    if is_production():
+        raise RuntimeError("legacy model registration is disabled in production")
     tmpdir = tempfile.mkdtemp(prefix="aegis_mlflow_promote_")
     signed_paths: list = []
     downloaded = _download_mlflow_artifact(run_id, artifact_path, tmpdir)

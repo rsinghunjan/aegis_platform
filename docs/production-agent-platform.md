@@ -136,6 +136,10 @@ policy; a configured endpoint alone does not establish a safe policy.
    Do not enable production promotion before those controls are implemented.
    The existing legacy workflow's local signing keys and GitHub environment
    approval are not a substitute for these controls.
+   The separate legacy governance promotion endpoint is disabled, and legacy
+   MLflow registration and serving-reference helpers fail closed in production.
+   Do not expose other legacy services or use their registry files as a
+   production deployment gate.
 
 The `aegis_signing.kms_attestation` module provides a DSSE signing and
 verification primitive for in-toto payload bytes using an explicitly pinned

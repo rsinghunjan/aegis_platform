@@ -150,6 +150,35 @@ all of those independently and guard against replay before trusting the
 evidence. The KMS key, IAM configuration, and live integration have not been
 verified.
 
+`services.model_evaluation_evidence` additionally checks a signed in-toto
+evaluation statement and report against a separately supplied, immutable
+per-tenant/model policy. The policy pins the dataset digest, evaluator image
+digest, KMS key, freshness limit, and required per-slice metric thresholds and
+sample counts. The verifier checks the candidate digest, exact report digest,
+and each threshold; it rejects missing, stale, malformed, or conflicting
+evidence. The candidate digest must be computed from the actual artifact bytes
+by trusted code and rechecked at deployment. Policies must be reviewed and
+loaded from trusted server configuration, never supplied by a promotion caller.
+
+The signed DSSE payload is an in-toto v1 statement with exactly one subject:
+the policy's model name and the candidate SHA-256. Its predicate type is
+`https://github.com/rsinghunjan/aegis_platform/attestations/model-evaluation/v1`;
+the predicate contains
+`tenant_id`, `dataset_sha256`, `evaluator_image_sha256`, `policy_sha256`,
+`report_sha256`, `run_id`, and UTC `completed_at` in second-resolution
+`YYYY-MM-DDTHH:MM:SSZ` form. `EvaluationPolicy.sha256()` hashes the canonical
+policy configuration, including decimal-string thresholds and required sample
+counts. The separately supplied report is UTF-8 JSON with a `metrics` array;
+each entry has `name`, `slice`, numeric `value`, and integer `samples`. Duplicate
+JSON keys or duplicate name/slice pairs are rejected. The reported statement
+digest is the SHA-256 of the signed payload bytes, not of its DSSE envelope.
+
+This validator only checks the signed claims and report. It does not prove that
+the dataset was privacy-reviewed or representative, that the claimed evaluator
+image actually ran in isolation, or that its results are truthful. A trusted
+signing service and isolated evaluator have not been implemented. The validator
+is not connected to model approval or deployment and does not unblock promotion.
+
 ### Planned model release controls
 
 The initial production use cases are incident prioritization, knowledge-answer
@@ -179,7 +208,8 @@ evidence. Reviewers must independently inspect the evidence and use the returned
 `evaluation_verified: false` and `authorizes_deployment: false`. These records
 are not release authorizations: a future release gate must verify trusted
 evaluation, enforce current policy, establish approval validity and expiration,
-and compare the exact verified artifact and evaluation before deployment. No
+and compare the artifact and evaluation with the validated statement's subject
+and signed-payload SHA-256 before deployment. No
 endpoint consumes these decisions for promotion. Configure identity and
 authorization so only intended human reviewers can exercise
 `aegis:model_approval_decide`;

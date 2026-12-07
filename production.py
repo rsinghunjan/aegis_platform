@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 from datetime import datetime, timezone
 
 from ai_core import AICore, AIQuotaExceeded, anomaly
+from agentic.authorization import OpaAuthorizer
 from agentic.deployment import (
     create_configured_agent_runtime,
     is_production,
@@ -171,12 +172,27 @@ def create_app(
 ) -> FastAPI:
     selected_runtime = runtime or create_configured_agent_runtime()
     oidc_identity = OIDCTenantIdentity.from_environment()
-    selected_tenant_authorizer = tenant_authorizer or (
-        oidc_identity.authorize_tenant if oidc_identity is not None else None
-    )
+    configured_sources = os.getenv("AEGIS_AUTHORIZATION_SOURCES")
+    if configured_sources is None:
+        sources = (
+            ["custom"] if tenant_authorizer is not None
+            else ["oidc"] if oidc_identity is not None
+            else []
+        )
+    else:
+        sources = [source.strip().lower() for source in configured_sources.split(",")]
+        if (
+            not sources
+            or any(source not in {"oidc", "opa", "custom"} for source in sources)
+            or len(set(sources)) != len(sources)
+        ):
+            raise RuntimeError("AEGIS_AUTHORIZATION_SOURCES contains invalid sources")
+    opa_authorizer = OpaAuthorizer.from_environment() if "opa" in sources else None
     selected_principal_resolver = principal_resolver or (
         oidc_identity.resolve_principal if oidc_identity is not None else None
     )
+    if "oidc" in sources and oidc_identity is not None:
+        selected_principal_resolver = oidc_identity.resolve_principal
     selected_execution_dispatcher = execution_dispatcher
     broker_url = os.getenv("CELERY_BROKER_URL") or os.getenv("AEGIS_BROKER_URL")
     if selected_execution_dispatcher is None and broker_url:
@@ -197,14 +213,18 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        if "oidc" in sources and oidc_identity is None:
+            raise RuntimeError("OIDC authorization requires OIDC identity configuration")
+        if "oidc" in sources and principal_resolver is not None:
+            raise RuntimeError("OIDC authorization requires the OIDC principal resolver")
+        if "custom" in sources and not callable(tenant_authorizer):
+            raise RuntimeError("custom authorization requires a tenant_authorizer")
         if is_production():
             if dev_providers_allowed():
                 raise RuntimeError(
                     "development AI providers are not allowed in production"
                 )
-            if not callable(tenant_authorizer) or not callable(
-                selected_principal_resolver
-            ):
+            if not sources or not callable(selected_principal_resolver):
                 raise RuntimeError(
                     "production requires an action-aware tenant authorizer "
                     "and trusted principal resolver"
@@ -326,19 +346,37 @@ def create_app(
     async def authorize(
         request: Request, tenant_id: str, action: str, actor: Optional[str] = None
     ) -> None:
-        if selected_tenant_authorizer is None:
+        if not sources:
             raise HTTPException(
                 status_code=503,
                 detail="agent API authorization is not configured",
             )
         principal = await resolve_principal(request)
-        allowed = selected_tenant_authorizer(
-            request, tenant_id, action, actor or principal.principal_id
-        )
-        if inspect.isawaitable(allowed):
-            allowed = await allowed
-        if not allowed:
-            raise HTTPException(status_code=403, detail="tenant access denied")
+        if is_production() and (
+            not principal.principal_id or not principal.principal_id.strip()
+        ):
+            raise HTTPException(status_code=503, detail="trusted principal is unavailable")
+        for source in sources:
+            if source == "opa":
+                if opa_authorizer is None:
+                    raise HTTPException(status_code=503, detail="OPA is not configured")
+                allowed = await opa_authorizer.authorize(tenant_id, action, principal)
+            else:
+                if source == "oidc":
+                    authorizer = (
+                        oidc_identity.authorize_tenant if oidc_identity else None
+                    )
+                else:
+                    authorizer = tenant_authorizer
+                if not callable(authorizer):
+                    raise HTTPException(status_code=503, detail="authorizer unavailable")
+                allowed = authorizer(
+                    request, tenant_id, action, actor or principal.principal_id
+                )
+                if inspect.isawaitable(allowed):
+                    allowed = await allowed
+            if allowed is not True:
+                raise HTTPException(status_code=403, detail="tenant access denied")
 
     async def dispatch_run(
         request: Request, run_id: str, tenant_id: str, *, resume: bool = False
@@ -368,6 +406,12 @@ def create_app(
             tenant_id, run_id, "resume" if resume else "execute", "queued"
         )
         return {"status": "QUEUED", "run_id": run_id, "dispatch_id": result}
+
+    def require_isolated_operator_state() -> None:
+        if is_production():
+            raise HTTPException(
+                status_code=503, detail="tenant-isolated operator state is unavailable"
+            )
 
     @app.get("/healthz", tags=["health"])
     def healthz() -> dict[str, str]:
@@ -633,6 +677,7 @@ def create_app(
     @app.get("/operator/ai/prompts", tags=["ai-workflows"])
     async def list_prompts(request: Request, tenant_id: str) -> dict[str, Any]:
         await authorize(request, tenant_id, "operator_read")
+        require_isolated_operator_state()
         return {"prompts": app.state.ai_workflow.prompts.list()}
 
     @app.post("/operator/ai/prompts", tags=["ai-workflows"])
@@ -643,6 +688,7 @@ def create_app(
         await authorize(
             request, body.tenant_id, "ai_policy_propose", principal.principal_id
         )
+        require_isolated_operator_state()
         try:
             return app.state.ai_workflow.prompts.propose(body.template, body.reason)
         except ValueError as exc:
@@ -654,6 +700,7 @@ def create_app(
     ) -> dict[str, Any]:
         principal = await resolve_principal(request)
         await authorize(request, body.tenant_id, "approve", principal.principal_id)
+        require_isolated_operator_state()
         workflow = app.state.ai_workflow
         try:
             return await asyncio.to_thread(
@@ -676,6 +723,7 @@ def create_app(
     ) -> dict[str, Any]:
         principal = await resolve_principal(request)
         await authorize(request, body.tenant_id, "approve", principal.principal_id)
+        require_isolated_operator_state()
         router = app.state.ai_workflow.inference_router
         try:
             router.reorder(body.order)
@@ -1040,7 +1088,7 @@ def create_app(
         return {
             "tenant_id": tenant_id,
             "identity": {
-                "tenant_authorizer_configured": selected_tenant_authorizer is not None,
+                "tenant_authorizer_configured": bool(sources),
                 "principal_resolver_configured": selected_principal_resolver is not None,
             },
             "execution": {

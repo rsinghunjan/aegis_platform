@@ -64,18 +64,16 @@ anchoring, and execution dispatcher configuration) for compliance dashboards
 and operator review. See [`docs/GOVERNANCE.md`](docs/GOVERNANCE.md) for the
 full governance control map.
 
-Agent HTTP routes fail closed until `create_app` is given a
-`tenant_authorizer(request, tenant_id, action, actor)` callback. The embedding
-service must derive identity and tenant membership from its trusted auth
-context; request-body tenant and actor fields are not credentials.
-The importable `production:app` is a bootable default with no authorizer or
-dispatcher configured: health/readiness work, while protected AI/agent requests
-fail closed. Production integrations must construct the app with trusted
-authorization, and configure an execution dispatcher and worker to run agent
-tools. In production mode, startup requires an explicitly injected
-action-aware authorizer, a principal resolver, a dispatcher, PostgreSQL
-stores, and disabled development providers; the default `production:app`
-does not satisfy these requirements.
+Agent HTTP routes fail closed until configured with an OIDC action-scope
+authorizer, OPA, or a
+`tenant_authorizer(request, tenant_id, action, actor)` callback. The service
+must derive identity and tenant membership from trusted auth context;
+request-body tenant and actor fields are not credentials. The default app has
+no authorizer or dispatcher unless configured, so protected requests fail
+closed. Production startup requires action-aware authorization, a principal
+resolver, a dispatcher, PostgreSQL stores, and disabled development providers.
+See the [deployment guide](docs/production-agent-platform.md) for authorization
+configuration and remaining release gates.
 
 `POST /agent/runs` only creates a durable run. Execution is queued separately
 through `/agent/runs/{run_id}/execute` using the injected

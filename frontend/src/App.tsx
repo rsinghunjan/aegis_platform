@@ -9,12 +9,23 @@ type Tab = "workflows" | "runs" | "approvals" | "evidence" | "analytics";
 
 export default function App() {
   const [tab, setTab] = useState<Tab>("workflows");
+  const [tenantId, setTenantId] = useState("");
   const [selectedRunId, setSelectedRunId] = useState("");
+  const [decisionBusy, setDecisionBusy] = useState(false);
 
   return (
     <main>
       <h1>Aegis AI Operations</h1>
       <p>Production operations for governed AI, ML, and LLM workflows.</p>
+      {tab !== "workflows" && (
+        <label>
+          Tenant ID:
+          <input value={tenantId} disabled={decisionBusy} onChange={(event) => {
+            setTenantId(event.target.value);
+            setSelectedRunId("");
+          }} />
+        </label>
+      )}
       <nav>
         <button onClick={() => setTab("runs")}>AI Runs</button>
         <button onClick={() => setTab("workflows")}>AI Workflows</button>
@@ -24,8 +35,11 @@ export default function App() {
       </nav>
 
       {tab === "workflows" && <AIWorkbench />}
-      {tab === "runs" && <RunMonitor />}
-      {tab === "approvals" && <ApprovalQueue />}
+      {tab !== "workflows" && !tenantId.trim() && <p>Enter a tenant ID to load operations.</p>}
+      {tab === "runs" && tenantId.trim() && <RunMonitor key={tenantId} tenantId={tenantId} />}
+      {tab === "approvals" && tenantId.trim() && (
+        <ApprovalQueue key={tenantId} tenantId={tenantId} onDecisionBusy={setDecisionBusy} />
+      )}
       {tab === "evidence" && (
         <div>
           <label>
@@ -35,10 +49,12 @@ export default function App() {
               onChange={(e) => setSelectedRunId(e.target.value)}
             />
           </label>
-          {selectedRunId && <EvidenceExplorer runId={selectedRunId} />}
+          {tenantId.trim() && selectedRunId && (
+            <EvidenceExplorer key={`${tenantId}:${selectedRunId}`} tenantId={tenantId} runId={selectedRunId} />
+          )}
         </div>
       )}
-      {tab === "analytics" && <AnalyticsPanel />}
+      {tab === "analytics" && tenantId.trim() && <AnalyticsPanel key={tenantId} tenantId={tenantId} />}
     </main>
   );
 }

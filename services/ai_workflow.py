@@ -12,6 +12,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field, StrictStr, ValidationError
 
+from agentic.environment import is_production
 from safety_checker import SafetyChecker
 from services.safety_classifier import build_llm_classifier
 from services.ai_storage import AIDataStore
@@ -158,16 +159,7 @@ class AIWorkflow:
 
     @staticmethod
     def _is_production() -> bool:
-        environment = (
-            os.getenv("AEGIS_ENV")
-            or os.getenv("ENVIRONMENT")
-            or os.getenv("ENV")
-            or ""
-        )
-        production_flag = os.getenv("AEGIS_PRODUCTION", "").lower()
-        return environment.strip().lower() in {"prod", "production"} or (
-            production_flag in {"1", "true", "yes"}
-        )
+        return is_production()
 
     @staticmethod
     def _default_embeddings():
@@ -377,6 +369,14 @@ class AIWorkflow:
             self.output_cost_per_1k,
         )
         response_sha256 = hashlib.sha256(answer.encode("utf-8")).hexdigest()
+        citations = [
+            {
+                "document_id": chunk.metadata["document_id"],
+                "chunk_index": chunk.metadata["chunk_index"],
+                "score": chunk.score,
+            }
+            for chunk in retrieved
+        ]
         try:
             with start_span(
                 "ai.audit.persist",
@@ -395,6 +395,7 @@ class AIWorkflow:
                     request_sha256=request_sha256,
                     response_sha256=response_sha256,
                     trace_id=get_trace_id(),
+                    citations=citations,
                 )
         except Exception as exc:
             logger.critical(
@@ -428,14 +429,7 @@ class AIWorkflow:
             "latency_ms": result.latency_ms,
             "cost_usd": cost_usd,
             "grounding": grounding,
-            "citations": [
-                {
-                    "document_id": chunk.metadata["document_id"],
-                    "chunk_index": chunk.metadata["chunk_index"],
-                    "score": chunk.score,
-                }
-                for chunk in retrieved
-            ],
+            "citations": citations,
         }
 
     def generate(

@@ -19,6 +19,7 @@ from api.db import Base
 from api import models  # noqa: F401 ensure model modules are imported for metadata
 from api.memory import _MemoryBase
 from agentic.runtime import AgentBase
+from services import model_approvals  # noqa: F401
 
 # this is the Alembic Config object, which provides access to the values within the .ini file
 config = context.config

@@ -1,14 +1,17 @@
 # Aegis AI Operations Dashboard
 
-An operator dashboard for production AI/ML/LLM workflows, talking to the
-read-only `/operator/agent/*` API exposed by `production.py`. It surfaces the
-governance, evidence, and operational status surrounding agent runs.
+An operator dashboard for AI/ML/LLM workflows, using the APIs exposed by
+`production.py`. It surfaces knowledge workflows, governance, evidence, and
+operational status surrounding agent runs.
 
 ## Features
 - **AI Run Monitor** — polls `/operator/agent/runs` and shows run status.
-- **Governance Queue** — lists pending approvals for operator decisions.
-- **AI Evidence Explorer** — renders a run's evidence hash chain and flags breaks.
-- **Run Analytics** — aggregates run counts by status.
+- **Governance Queue** — lists tenant-scoped pending approvals and shows the
+  planned step before an authorized decision.
+- **AI Evidence Explorer** — displays evidence hash links; it does not
+  cryptographically verify them.
+- **AI Insights** — shows tenant-scoped telemetry, recommendations, and
+  advisory policy suggestions.
 
 ## Development
 
@@ -18,8 +21,18 @@ npm install
 npm run dev
 ```
 
-The dev server proxies `/operator` and `/agent` requests to
+The dev server proxies `/ai`, `/operator`, and `/agent` requests to
 `http://localhost:8000` (the FastAPI control plane) — see `vite.config.ts`.
+The knowledge workbench can create a follow-up action from a cited answer,
+inspect its plan, decide pending step approvals, and queue resumption. It does
+not implement a browser OIDC login or attach bearer tokens. Deploy it with an
+appropriate authenticated integration or identity-aware proxy; entering a
+tenant ID does not authenticate the user. Each caller still needs the
+corresponding tenant-scoped API permissions.
+Operations views use `operator_read` for insights and run monitoring, `read`
+for evidence and approval review, and `approve` for decisions. Approving a
+step does not automatically resume execution. Insight telemetry is bounded and
+may fall back to process-local state if its database is unavailable.
 
 ## Build
 

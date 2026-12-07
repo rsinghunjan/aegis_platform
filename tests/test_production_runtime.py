@@ -237,7 +237,7 @@ def test_production_initializes_and_checks_all_configured_databases(monkeypatch,
     engines = [store.engine for store in stores]
     initialized = []
     for store in stores:
-        monkeypatch.setattr(store, "database_url", "postgresql://db/aegis")
+        monkeypatch.setattr(store, "database_url", "postgresql://db/aegis?sslmode=verify-full")
         monkeypatch.setattr(store, "initialize", lambda: initialized.append(True))
     monkeypatch.setenv("AEGIS_ENV", "production")
     monkeypatch.setenv("AEGIS_ALLOW_DEV_PROVIDERS", "false")
@@ -254,6 +254,33 @@ def test_production_initializes_and_checks_all_configured_databases(monkeypatch,
             assert client.get("/readyz").status_code == 503
         finally:
             event.remove(engines[1], "before_cursor_execute", fail_query)
+
+
+@pytest.mark.parametrize("unsafe_store", [0, 1, 2])
+def test_production_checks_tls_on_actual_stores(monkeypatch, tmp_path, unsafe_store):
+    monkeypatch.setenv("AEGIS_AI_DATABASE_URL", f"sqlite:///{tmp_path / 'ai.db'}")
+    runtime = AgentRuntime(store=AgentStore(f"sqlite:///{tmp_path / 'agent.db'}"))
+    app = create_app(
+        runtime,
+        tenant_authorizer=lambda *_args: True,
+        principal_resolver=lambda _request: AgentPrincipal(principal_id="operator"),
+        execution_dispatcher=CollectingDispatcher(),
+    )
+    stores = [
+        runtime.store,
+        app.state.ai_workflow.data_store,
+        app.state.ai_core.observability.store,
+    ]
+    for store in stores:
+        monkeypatch.setattr(store, "database_url", "postgresql://db/aegis?sslmode=verify-full")
+    monkeypatch.setattr(stores[unsafe_store], "database_url", "postgresql://db/aegis")
+    monkeypatch.setenv("AEGIS_ENV", "production")
+    monkeypatch.setenv("AEGIS_ALLOW_DEV_PROVIDERS", "false")
+    monkeypatch.delenv("PGSSLMODE", raising=False)
+
+    with pytest.raises(RuntimeError, match="sslmode=verify-full"):
+        with TestClient(app):
+            pass
 
 
 @pytest.mark.parametrize(
@@ -533,9 +560,11 @@ def test_agent_approval_requires_authorized_actor(tmp_path):
     authorizations = []
     dispatcher = CollectingDispatcher()
 
-    def authorize(_request, tenant_id, action, actor):
+    def authorize(request, tenant_id, action, actor):
         authorizations.append((tenant_id, action, actor))
-        return actor == "release-manager" or actor is None
+        return (actor == "release-manager" or actor is None) and request.headers.get(
+            "x-deny-action"
+        ) != action
 
     with TestClient(
         create_app(
@@ -566,6 +595,33 @@ def test_agent_approval_requires_authorized_actor(tmp_path):
         approval_id = runtime.list_approvals(
             "tenant-a", status="pending"
         )[0].approval_id
+        review = client.get(
+            f"/agent/approvals/{approval_id}", params={"tenant_id": "tenant-a"}
+        )
+        assert review.status_code == 200
+        assert review.json()["approval"]["approval_id"] == approval_id
+        assert review.json()["step"]["tool_name"] == "release"
+        assert review.json()["step"]["input"] == {}
+        assert client.get(
+            f"/agent/approvals/{approval_id}", params={"tenant_id": "tenant-b"}
+        ).status_code == 404
+        assert client.get(
+            f"/agent/approvals/{approval_id}", params={"tenant_id": "tenant-a"},
+            headers={"x-deny-action": "read"},
+        ).status_code == 403
+        from agentic.runtime import AgentRunRow
+        with runtime.store.sessions() as session:
+            row = session.get(AgentRunRow, run_id)
+            original_plan = row.plan_json
+            row.plan_json = {**original_plan, "plan_id": "changed"}
+            session.commit()
+        assert client.get(
+            f"/agent/approvals/{approval_id}", params={"tenant_id": "tenant-a"}
+        ).status_code == 409
+        with runtime.store.sessions() as session:
+            row = session.get(AgentRunRow, run_id)
+            row.plan_json = original_plan
+            session.commit()
         wrong_approval = client.post(
             f"/agent/runs/{run_id}/approve",
             json={

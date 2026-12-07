@@ -12,6 +12,9 @@ from typing import Optional
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 logger = logging.getLogger(__name__)
+TORCH_EVALUATION_UNAVAILABLE = (
+    "Torch evaluation is unavailable until a real labeled evaluation is configured"
+)
 
 
 def download_s3_artifact(s3_url: str, dst_dir: str) -> str:
@@ -57,6 +60,8 @@ def artifact_sha256(path: str) -> str:
 def evaluate_sklearn(
     model_file: str, test_csv: Optional[str], label_col: str, metric: str
 ) -> float:
+    if metric not in {"accuracy", "rmse"}:
+        raise ValueError(f"unsupported metric: {metric}")
     import joblib
     from sklearn.datasets import load_iris
     from sklearn.metrics import accuracy_score, mean_squared_error
@@ -81,22 +86,7 @@ def evaluate_sklearn(
 def evaluate_torch(
     model_file: str, test_csv: Optional[str], label_col: str, metric: str
 ) -> float:
-    import torch
-
-    try:
-        model = torch.jit.load(model_file)
-        model.eval()
-    except Exception as exc:
-        raise RuntimeError(
-            "Torch evaluation supports TorchScript artifacts only"
-        ) from exc
-
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model.to(device)
-    inputs = torch.randn(100, 3, 32, 32, device=device)
-    with torch.no_grad():
-        predictions = model(inputs).argmax(dim=1).cpu().numpy()
-    return float((predictions >= 0).mean())
+    raise ValueError(TORCH_EVALUATION_UNAVAILABLE)
 
 
 def compute_metric(
@@ -132,10 +122,18 @@ def main(argv: Optional[list[str]] = None) -> int:
         "status": "error",
         "mode": args.mode,
         "metric": args.metric,
-        "baseline": args.baseline,
-        "tolerance": args.tolerance,
+        "baseline": args.baseline if math.isfinite(args.baseline) else None,
+        "tolerance": args.tolerance if math.isfinite(args.tolerance) else None,
     }
     try:
+        if args.metric not in {"accuracy", "rmse"}:
+            raise ValueError(f"unsupported metric: {args.metric}")
+        if not math.isfinite(args.baseline) or not math.isfinite(args.tolerance):
+            raise ValueError("baseline and tolerance must be finite")
+        if args.tolerance < 0:
+            raise ValueError("tolerance must be non-negative")
+        if args.mode == "torch":
+            raise ValueError(TORCH_EVALUATION_UNAVAILABLE)
         if args.mlflow_run_id:
             if not args.mlflow_artifact_path:
                 raise ValueError(
@@ -161,19 +159,24 @@ def main(argv: Optional[list[str]] = None) -> int:
         score = compute_metric(
             args.mode, artifact_path, args.test_data, args.label_col, args.metric
         )
+        if not math.isfinite(score):
+            raise ValueError("evaluation score must be finite")
         if artifact_sha256(artifact_path) != digest:
             raise ValueError("artifact changed during evaluation")
         result.update({"artifact_path": artifact_path, "artifact_sha256": digest, "score": score})
-        result["status"] = (
-            "passed" if score + args.tolerance >= args.baseline else "failed"
+        passed = (
+            score + args.tolerance >= args.baseline
+            if args.metric == "accuracy"
+            else score <= args.baseline + args.tolerance
         )
+        result["status"] = "passed" if passed else "failed"
         return_code = 0 if result["status"] == "passed" else 2
     except Exception as exc:
         logger.exception("Model validation failed")
         result["error"] = str(exc)
         return_code = 1
 
-    output = json.dumps(result, sort_keys=True)
+    output = json.dumps(result, sort_keys=True, allow_nan=False)
     if args.emit_json:
         output_path = Path(args.emit_json)
         output_path.parent.mkdir(parents=True, exist_ok=True)

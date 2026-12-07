@@ -35,7 +35,8 @@ from agentic.capabilities import CapabilityCatalog
 from agentic.oci_sandbox import GVisorSandboxExecutor
 from agentic.evidence_anchor import EvidenceAnchorBackend, HttpTransparencyLogBackend
 from agentic.sandbox import SandboxBoundary, SandboxProfile
-from aegis_db.migrations import upgrade_database
+from aegis_db.migrations import upgrade_database, verify_database_schema
+from agentic.environment import is_production
 
 
 class RiskLevel(str, Enum):
@@ -371,7 +372,10 @@ class AgentStore:
         return self._sessions
 
     def initialize(self) -> None:
-        upgrade_database(self.database_url)
+        if is_production():
+            verify_database_schema(self.database_url)
+        else:
+            upgrade_database(self.database_url)
         with self.sessions() as session:
             legacy_pending = session.scalars(
                 select(ApprovalRow).where(
@@ -638,12 +642,15 @@ class AgentRuntime:
         goal: str,
         budget: float = 0.0,
         idempotency_key: Optional[str] = None,
+        knowledge_context: Optional[dict[str, Any]] = None,
     ) -> AgentRun:
         self.store.initialize()
         if not tenant_id or not goal:
             raise AgentRuntimeError("tenant_id and goal are required")
         if budget < 0:
             raise AgentRuntimeError("budget cannot be negative")
+        if knowledge_context is not None and idempotency_key:
+            raise AgentRuntimeError("Knowledge actions do not support idempotency keys")
         with self.store.sessions() as session:
             if idempotency_key:
                 existing = session.scalar(
@@ -684,6 +691,10 @@ class AgentRuntime:
                     "budget": budget,
                 },
             )
+            if knowledge_context is not None:
+                self._add_evidence(
+                    session, row, "knowledge_action", _persistable(knowledge_context)
+                )
             session.commit()
             return self._as_run(row)
 
@@ -1050,6 +1061,7 @@ class AgentRuntime:
         status: Optional[str] = None,
         offset: int = 0,
         limit: int = 50,
+        run_id: Optional[str] = None,
     ) -> list[Approval]:
         with self.store.sessions() as session:
             query = select(ApprovalRow)
@@ -1057,6 +1069,8 @@ class AgentRuntime:
                 query = query.where(ApprovalRow.tenant_id == tenant_id)
             if status is not None:
                 query = query.where(ApprovalRow.status == status)
+            if run_id is not None:
+                query = query.where(ApprovalRow.run_id == run_id)
             rows = session.scalars(
                 query.order_by(ApprovalRow.created_at)
                 .offset(max(0, offset))
@@ -1066,6 +1080,38 @@ class AgentRuntime:
                 self._as_approval(row)
                 for row in rows
             ]
+
+    def get_approval(self, tenant_id: str, approval_id: str) -> Optional[Approval]:
+        with self.store.sessions() as session:
+            row = session.get(ApprovalRow, approval_id)
+            if row is None or row.tenant_id != tenant_id:
+                return None
+            return self._as_approval(row)
+
+    def approval_review(self, tenant_id: str, approval_id: str) -> dict[str, Any]:
+        with self.store.sessions() as session:
+            approval = session.get(ApprovalRow, approval_id)
+            if approval is None or approval.tenant_id != tenant_id or approval.status != "pending":
+                raise AgentRuntimeError("Pending approval not found")
+            run = self._owned_run(session, approval.run_id, tenant_id)
+            if approval.plan_hash != _hash(run.plan_json or {}) or not run.plan_json:
+                raise AgentRuntimeError("Approval plan is no longer active")
+            plan = Plan.parse_obj(run.plan_json)
+            step = next((item for item in plan.steps if item.step_id == approval.step_id), None)
+            if step is None or step.tool_name != approval.tool_name:
+                raise AgentRuntimeError("Approval step is not in the active plan")
+            knowledge = session.scalar(
+                select(EvidenceRow).where(
+                    EvidenceRow.run_id == run.run_id,
+                    EvidenceRow.tenant_id == tenant_id,
+                    EvidenceRow.kind == "knowledge_action",
+                ).limit(1)
+            )
+            return {
+                "approval": self._as_approval(approval).dict(),
+                "step": step.dict(),
+                "knowledge": knowledge.metadata_json if knowledge else None,
+            }
 
     def list_runs(
         self, tenant_id: str, offset: int = 0, limit: int = 50
@@ -1551,10 +1597,21 @@ class AgentRuntime:
                 )
             )
             effective_autonomous = autonomous and not approved
+            knowledge_action = session.scalar(
+                select(EvidenceRow.evidence_id).where(
+                    EvidenceRow.run_id == run_id,
+                    EvidenceRow.tenant_id == tenant_id,
+                    EvidenceRow.kind == "knowledge_action",
+                ).limit(1)
+            )
+            policy_spec = (
+                spec.copy(update={"requires_approval": True})
+                if knowledge_action and not approved else spec
+            )
             if hasattr(self.policy, "evaluate_with_evidence"):
                 action, reason, policy_evidence = self.policy.evaluate_with_evidence(
                     run,
-                    spec,
+                    policy_spec,
                     role,
                     environment,
                     scopes,
@@ -1565,7 +1622,7 @@ class AgentRuntime:
             else:
                 action, reason = self.policy.evaluate(
                     run,
-                    spec,
+                    policy_spec,
                     role,
                     environment,
                     scopes,
@@ -1573,6 +1630,8 @@ class AgentRuntime:
                     effective_autonomous,
                 )
                 policy_evidence = {"policy_version": policy_version}
+            if knowledge_action and action == "allow" and not approved:
+                action, reason = "review", "knowledge_action_requires_approval"
             decision = PolicyDecisionRow(
                 decision_id=str(uuid.uuid4()),
                 run_id=run_id,

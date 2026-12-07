@@ -1,7 +1,10 @@
 # Production agent and AI deployment
 
-> **Not production-ready:** Complete the environment-specific release gates
-> below before deployment. Prompt management and routing changes are disabled
+> **Not production-ready:** Configuration rendering and isolated image smoke
+> checks do not verify a deployment. External services, trusted evaluation and
+> approval evidence, signed deployment attestations, deployment and rollback
+> integration, recovery, and end-to-end authorization still require validation.
+> Prompt management and routing changes are disabled
 > in production because their state is not tenant-isolated.
 > The broker must be private and accessible only to trusted publishers:
 > worker messages carry execution identity and are not independently signed.
@@ -22,22 +25,34 @@ the release gates below.
 2. Provision PostgreSQL with the `vector` extension, an authenticated broker
    and result backend, an OIDC issuer, and a model provider. Configure their
    network access, TLS trust, backups, retention, and credentials separately.
+   Apply the agent database migrations as a separate, reviewed deployment step
+   using `DATABASE_URL="$AEGIS_AGENT_DATABASE_URL" python -m scripts.db_migrate`.
+   API and agent-worker startup verify the agent migration revision in
+   production; they do not upgrade it. AI storage currently initializes its
+   own tables, so its DDL permissions and migration process need separate review.
 3. Copy `docker/production.env.example` to `.env.production` at the repository
    root, restrict file permissions (for example `chmod 600 .env.production`),
    and replace every placeholder. Pin `AEGIS_IMAGE` to an immutable digest.
    The environment file is ignored by Git but remains readable to the host and
    Docker administrators; use your host's secret management controls.
    Set database and broker TLS options and CA certificates for your services.
+   Production startup requires PostgreSQL URLs with `sslmode=verify-full`,
+   trusted identity and tenant authorization, an agent dispatcher, and no
+   development AI providers or automatic agent migrations. The default Celery
+   dispatcher also requires a queue, TLS-protected broker and configured result
+   backend; Redis URLs must include `ssl_cert_reqs=required`. Configure and
+   verify transport security for any other result backend separately.
+   Configured AI-core and memory database URLs must also use verified PostgreSQL
+   TLS.
 4. Configure the authorization sources described below. A custom authorizer
    requires an application entry point calling `create_app` with a trusted
    `tenant_authorizer`; include it in the image and override the Compose API
    command to run `uvicorn your_module:app --host 0.0.0.0 --port 8000`.
    Startup also requires a trusted principal resolver, an execution dispatcher,
    PostgreSQL agent, AI and AI-core stores, and
-   disabled development providers. When using Celery, set the same nonempty
-   `AEGIS_AGENT_QUEUE` on API and worker and configure the worker to consume it.
-   Startup initializes the application schemas, so the database identity needs
-   the required schema permissions. Coordinate migrations before scaling.
+   disabled development providers. OIDC issuer and JWKS URLs must use HTTPS
+   in production. When using Celery, set the same nonempty `AEGIS_AGENT_QUEUE`
+   on API and worker and configure the worker to consume it.
 5. Once authorization and the other release gates above are resolved, start and
    inspect the services:
 
@@ -76,7 +91,8 @@ for all selected sources and a separate injected resolver is not accepted.
 OIDC requires the verified tenant claim (`AEGIS_OIDC_TENANT_CLAIM`, default
 `tenant_id`) to contain the requested tenant and an exact `aegis:<action>` scope.
 Actions are `read`, `execute`, `approve`, `operator_read`, `ai_knowledge_write`,
-`ai_generate`, `ai_feedback`, and `ai_policy_propose`. Scopes apply to every
+`ai_generate`, `ai_feedback`, `ai_policy_propose`, `model_approval_create`,
+`model_approval_read`, and `model_approval_decide`. Scopes apply to every
 tenant in the claim; use tenant-specific tokens or an additional policy source
 when permissions differ by tenant. Configure the identity provider to issue
 only appropriate scopes, especially `aegis:approve`.
@@ -115,10 +131,89 @@ policy; a configured endpoint alone does not establish a safe policy.
    budget limits. Keep feedback-derived changes human-reviewed: the current
    feedback loop proposes candidates and does not automatically alter prompts
    or models.
-8. Configure the GitHub `model-promotion` environment with required reviewers,
-   `MLFLOW_TRACKING_URI` and `AEGIS_BASE_URL` variables, and the required
-   operator/signing secrets. Verify a signed promotion and audit artifact before
-   enabling production promotion.
+8. The signed-promotion workflow is intentionally blocked until trusted isolated
+   evaluation, artifact-specific approval and attestation verification exist.
+   Do not enable production promotion before those controls are implemented.
+   The existing legacy workflow's local signing keys and GitHub environment
+   approval are not a substitute for these controls.
+
+The `aegis_signing.kms_attestation` module provides a DSSE signing and
+verification primitive for in-toto payload bytes using an explicitly pinned
+AWS KMS asymmetric key ARN and `RSASSA_PSS_SHA_256`. Use an RSA KMS
+`SIGN_VERIFY` key, workload identity, and separately scoped signing and
+verification IAM permissions; do not grant signing permission to evaluation
+jobs running untrusted model code. The module is not wired to promotion or
+deployment. A valid signature authenticates the bytes and key only: it does
+not validate the statement, artifact digest, evaluator isolation, data, policy,
+tenant, approval, or deployment target. A future release gate must validate
+all of those independently and guard against replay before trusting the
+evidence. The KMS key, IAM configuration, and live integration have not been
+verified.
+
+`services.model_evaluation_evidence` additionally checks a signed in-toto
+evaluation statement and report against a separately supplied, immutable
+per-tenant/model policy. The policy pins the dataset digest, evaluator image
+digest, KMS key, freshness limit, and required per-slice metric thresholds and
+sample counts. The verifier checks the candidate digest, exact report digest,
+and each threshold; it rejects missing, stale, malformed, or conflicting
+evidence. The candidate digest must be computed from the actual artifact bytes
+by trusted code and rechecked at deployment. Policies must be reviewed and
+loaded from trusted server configuration, never supplied by a promotion caller.
+
+The signed DSSE payload is an in-toto v1 statement with exactly one subject:
+the policy's model name and the candidate SHA-256. Its predicate type is
+`https://github.com/rsinghunjan/aegis_platform/attestations/model-evaluation/v1`;
+the predicate contains
+`tenant_id`, `dataset_sha256`, `evaluator_image_sha256`, `policy_sha256`,
+`report_sha256`, `run_id`, and UTC `completed_at` in second-resolution
+`YYYY-MM-DDTHH:MM:SSZ` form. `EvaluationPolicy.sha256()` hashes the canonical
+policy configuration, including decimal-string thresholds and required sample
+counts. The separately supplied report is UTF-8 JSON with a `metrics` array;
+each entry has `name`, `slice`, numeric `value`, and integer `samples`. Duplicate
+JSON keys or duplicate name/slice pairs are rejected. The reported statement
+digest is the SHA-256 of the signed payload bytes, not of its DSSE envelope.
+
+This validator only checks the signed claims and report. It does not prove that
+the dataset was privacy-reviewed or representative, that the claimed evaluator
+image actually ran in isolation, or that its results are truthful. A trusted
+signing service and isolated evaluator have not been implemented. The validator
+is not connected to model approval or deployment and does not unblock promotion.
+
+### Planned model release controls
+
+The initial production use cases are incident prioritization, knowledge-answer
+reliability, and model-evaluation failure classification. Representative,
+privacy-reviewed datasets still need to be collected for all three; their
+reviewed evaluation policies and thresholds must be specific to the use case.
+See [classifier data collection](classifier-data-collection.md). The synthetic
+reference data cannot authorize a production release.
+
+The planned KServe target uses a dedicated namespace for each tenant, selected
+from trusted server-side configuration rather than a caller-supplied namespace.
+Namespace isolation also requires appropriate Kubernetes RBAC, network, storage,
+and workload-identity controls; a namespace by itself is not a complete security
+boundary. Releases require tenant-scoped human approval bound to the exact
+artifact and trusted evaluation evidence. A canary must be reviewed by a human
+before a separate approval can move it to full traffic; the review must include
+the actual canary metrics and deployment state. Define and review monitoring
+thresholds, rollout windows, and rollback criteria for each deployment before
+enabling this workflow. The deployment adapter, trusted evaluation, canary
+approval, monitoring, and rollback are not yet implemented.
+
+The `/models/approvals` API records tenant-scoped human decisions bound to an
+artifact digest and an evaluation digest. The requester supplies both digests;
+the API does **not** retrieve or verify the artifact, evaluation, or signed
+evidence. Reviewers must independently inspect the evidence and use the returned
+`review_sha256` when deciding. Every response reports
+`evaluation_verified: false` and `authorizes_deployment: false`. These records
+are not release authorizations: a future release gate must verify trusted
+evaluation, enforce current policy, establish approval validity and expiration,
+and compare the artifact and evaluation with the validated statement's subject
+and signed-payload SHA-256 before deployment. No
+endpoint consumes these decisions for promotion. Configure identity and
+authorization so only intended human reviewers can exercise
+`aegis:model_approval_decide`;
+the API records a trusted principal but cannot prove a person reviewed it.
 
 The Compose example uses placeholder identity endpoints and image coordinates;
 replace them for the deployment. CI and local container tests cannot verify

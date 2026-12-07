@@ -1,34 +1,71 @@
-/**
- * Minimal typed client for the Aegis operator read-only API
- * (`/operator/agent/*`) exposed by `production.py`.
- */
-
 export interface AgentRunSummary {
-  id: string;
-  goal: string;
+  run_id: string;
+  goal_hash: string;
   status: string;
-  tenant_id: string;
+  risk: string;
   created_at: string;
+  updated_at: string;
+  result_hash: string | null;
 }
 
 export interface ApprovalSummary {
-  id: string;
+  approval_id: string;
   run_id: string;
+  step_id: string;
+  tenant_id: string;
+  tool_name: string;
   status: string;
-  risk_level: string;
-  requested_at: string;
+  requested_at: string | null;
+  expires_at: string | null;
+  plan_hash: string | null;
+  policy_version: string | null;
+  capability_version: string | null;
+}
+
+export interface ApprovalReview {
+  approval: ApprovalSummary;
+  step: {
+    step_id: string;
+    tool_name: string;
+    input: Record<string, unknown>;
+    acceptance_criteria: Record<string, unknown>;
+  };
+  knowledge: KnowledgeAction["knowledge"] | null;
+}
+
+export interface AIInsights {
+  summary: {
+    tenant_id: string;
+    answers: number;
+    failure_rate: number;
+    uncited_rate: number;
+    p95_latency_ms: number;
+    total_cost_usd: number;
+    quota_rejections: number;
+    inferences: number;
+    inference_failures: number;
+    inference_cost_usd: number;
+    agent_events: number;
+    agent_failures: number;
+  };
+  recommendations: Array<{ code: string; action: string }>;
+  policy_suggestions: Array<{
+    policy: string; change: string; reason: string; requires_human_approval: boolean;
+  }>;
 }
 
 export interface EvidenceEntry {
-  id: string;
+  evidence_id: string;
   run_id: string;
-  step_index: number;
-  hash: string;
-  previous_hash: string | null;
+  kind: string;
+  sha256: string;
+  previous_sha256: string | null;
+  metadata: Record<string, unknown>;
   created_at: string;
 }
 
 export interface AIAnswer {
+  request_id: string;
   answer: string;
   model: string;
   provider: string;
@@ -40,6 +77,24 @@ export interface AIAnswer {
     chunk_index: number;
     score: number;
   }>;
+}
+
+export interface KnowledgeAction {
+  run: { run_id: string; status: string };
+  plan: {
+    steps: Array<{
+      step_id: string;
+      tool_name: string;
+      input: Record<string, unknown>;
+      acceptance_criteria: Record<string, unknown>;
+    }>;
+  } | null;
+  knowledge: {
+    request_id: string;
+    response_sha256: string;
+    citations: AIAnswer["citations"];
+  };
+  approvals: Array<{ approval_id: string; step_id: string; tool_name: string }>;
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -65,14 +120,50 @@ export const aegisApi = {
       method: "POST",
       body: JSON.stringify({ tenant_id: tenantId, query }),
     }),
-  listRuns: () => request<AgentRunSummary[]>("/operator/agent/runs"),
-  getRun: (runId: string) => request<AgentRunSummary>(`/operator/agent/runs/${runId}`),
-  listApprovals: () => request<ApprovalSummary[]>("/operator/agent/approvals"),
-  decideApproval: (approvalId: string, decision: "approve" | "deny") =>
-    request<ApprovalSummary>(`/operator/agent/approvals/${approvalId}`, {
+  createKnowledgeAction: (tenantId: string, requestId: string, goal: string, budget: number) =>
+    request<{ run_id: string; status: string }>("/ai/actions", {
       method: "POST",
-      body: JSON.stringify({ decision }),
+      body: JSON.stringify({
+        tenant_id: tenantId, answer_request_id: requestId, goal, budget,
+      }),
     }),
-  listEvidence: (runId: string) =>
-    request<EvidenceEntry[]>(`/operator/agent/runs/${runId}/evidence`),
+  getKnowledgeAction: (tenantId: string, runId: string) =>
+    request<KnowledgeAction>(
+      `/ai/actions/${encodeURIComponent(runId)}?tenant_id=${encodeURIComponent(tenantId)}`,
+    ),
+  dispatchKnowledgeAction: (tenantId: string, runId: string, resume: boolean) =>
+    request<{ status: string }>(
+      `/agent/runs/${encodeURIComponent(runId)}/${resume ? "resume" : "execute"}`,
+      { method: "POST", body: JSON.stringify({ tenant_id: tenantId }) },
+    ),
+  decideKnowledgeAction: (
+    tenantId: string, approvalId: string, decision: "approve" | "deny", reason: string,
+  ) =>
+    request<{ status: string }>(
+      `/agent/approvals/${encodeURIComponent(approvalId)}/decision`,
+      { method: "POST", body: JSON.stringify({ tenant_id: tenantId, decision, reason }) },
+    ),
+  getInsights: (tenantId: string) =>
+    request<AIInsights>(`/operator/ai/insights?tenant_id=${encodeURIComponent(tenantId)}`),
+  listRuns: (tenantId: string, offset = 0, limit = 50) =>
+    request<{ items: AgentRunSummary[]; offset: number; limit: number }>(
+      `/operator/agent/runs?tenant_id=${encodeURIComponent(tenantId)}&offset=${offset}&limit=${limit}`,
+    ),
+  listApprovals: (tenantId: string, offset = 0, limit = 50) =>
+    request<ApprovalSummary[]>(
+      `/agent/approvals?tenant_id=${encodeURIComponent(tenantId)}&status=pending&offset=${offset}&limit=${limit}`,
+    ),
+  getApproval: (tenantId: string, approvalId: string) =>
+    request<ApprovalReview>(
+      `/agent/approvals/${encodeURIComponent(approvalId)}?tenant_id=${encodeURIComponent(tenantId)}`,
+    ),
+  decideApproval: (tenantId: string, approvalId: string, decision: "approve" | "deny", reason: string) =>
+    request<{ approval: ApprovalSummary; status: string; run_id: string }>(`/agent/approvals/${encodeURIComponent(approvalId)}/decision`, {
+      method: "POST",
+      body: JSON.stringify({ tenant_id: tenantId, decision, reason }),
+    }),
+  listEvidence: (tenantId: string, runId: string) =>
+    request<EvidenceEntry[]>(
+      `/agent/runs/${encodeURIComponent(runId)}/evidence?tenant_id=${encodeURIComponent(tenantId)}`,
+    ),
 };

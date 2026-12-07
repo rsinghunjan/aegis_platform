@@ -4,11 +4,24 @@ from __future__ import annotations
 import asyncio
 import os
 from typing import Any
+from urllib.parse import urlsplit
 
 import jwt
 from fastapi import HTTPException, Request
 
+from agentic.environment import is_production
 from agentic.worker import AgentPrincipal
+
+
+def _scopes(claims: dict[str, Any]) -> list[str]:
+    scopes = claims.get("scopes", claims.get("scope", claims.get("scp", [])))
+    if isinstance(scopes, str):
+        scopes = scopes.split()
+    if not isinstance(scopes, list) or not all(
+        isinstance(scope, str) for scope in scopes
+    ):
+        return []
+    return scopes
 
 
 class OIDCTenantIdentity:
@@ -35,6 +48,16 @@ class OIDCTenantIdentity:
             raise RuntimeError(
                 "OIDC_JWKS_URI, OIDC_ISSUER, and OIDC_AUDIENCE must be configured together"
             )
+        production = is_production()
+        if production:
+            for name, value in (("OIDC_JWKS_URI", jwks_uri), ("OIDC_ISSUER", issuer)):
+                try:
+                    parsed = urlsplit(value)
+                    valid = parsed.scheme == "https" and bool(parsed.hostname)
+                except ValueError:
+                    valid = False
+                if not valid:
+                    raise RuntimeError(f"{name} must be an HTTPS URL in production")
         return cls(
             jwks_uri,
             issuer,
@@ -84,14 +107,6 @@ class OIDCTenantIdentity:
         if not isinstance(principal_id, str) or not principal_id.strip():
             raise HTTPException(status_code=401, detail="Invalid token subject")
 
-        scopes = claims.get("scopes", claims.get("scope", claims.get("scp", [])))
-        if isinstance(scopes, str):
-            scopes = scopes.split()
-        if not isinstance(scopes, list) or not all(
-            isinstance(scope, str) for scope in scopes
-        ):
-            scopes = []
-
         role = claims.get("role", "agent")
         environment = claims.get(
             "environment", os.getenv("AEGIS_AGENT_ENVIRONMENT", "production")
@@ -100,7 +115,7 @@ class OIDCTenantIdentity:
             principal_id=principal_id,
             role=role if isinstance(role, str) else "agent",
             environment=environment if isinstance(environment, str) else "production",
-            scopes=scopes,
+            scopes=_scopes(claims),
         )
 
     async def authorize_tenant(

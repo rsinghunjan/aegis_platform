@@ -32,6 +32,14 @@ policy suggestions. It requires the existing `operator_read` authorization.
 The existing authorization callbacks remain required; a tenant ID is not
 authentication.
 
+`POST /ai/actions` links a user-specified follow-up run to a previously
+recorded, tenant-scoped cited answer. Each tool step requires a human approval
+in addition to the normal policy gate. The link records source identifiers and
+the answer hash, not the answer text; it does not prove that the answer is
+grounded or that the proposed action is appropriate. See
+[the workflow guide](ai_workflows.md#governed-agent-operations-and-feedback)
+for the review and execution sequence.
+
 The answer response includes `repeated_query`, indicating whether the same
 tenant asked the same exact query within the retained memory window.
 It is a best-effort signal, not durable deduplication or idempotency.

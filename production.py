@@ -9,10 +9,10 @@ import math
 import os
 from contextlib import asynccontextmanager
 import inspect
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, constr
 
 from datetime import datetime, timezone
 
@@ -20,10 +20,11 @@ from ai_core import AICore, AIQuotaExceeded, anomaly
 from agentic.authorization import OpaAuthorizer
 from agentic.deployment import (
     create_configured_agent_runtime,
-    is_production,
     require_postgresql,
+    validate_production_api_configuration,
 )
 from agentic.identity import OIDCTenantIdentity
+from agentic.environment import is_production
 from agentic.runtime import AgentRuntime, AgentRuntimeError, AgentStore
 from agentic.worker import (
     AgentExecutionMessage,
@@ -35,6 +36,7 @@ from services.ai_evaluation import tuning_recommendations
 from services.prompt_eval import build_prompt_evaluator
 from services.ai_workflow import AIWorkflow, AIWorkflowError
 from services.inference.gateway import dev_providers_allowed
+from services.model_approvals import ModelApprovalConflict, ModelApprovalStore
 from services.observability.ai_metrics import CONTENT_TYPE_LATEST, render_metrics
 from services.observability.tracing import (
     get_trace_id,
@@ -72,6 +74,26 @@ class ApprovalDecisionRequest(BaseModel):
     reason: str = ""
 
 
+class CreateModelApprovalRequest(BaseModel):
+    tenant_id: constr(strict=True, strip_whitespace=True, min_length=1, max_length=128)
+    model_name: constr(strict=True, strip_whitespace=True, min_length=1, max_length=128)
+    artifact_sha256: constr(strict=True, min_length=64, max_length=64, regex=r"^[0-9a-f]{64}$")
+    evaluation_sha256: constr(strict=True, min_length=64, max_length=64, regex=r"^[0-9a-f]{64}$")
+
+    class Config:
+        extra = "forbid"
+
+
+class ModelApprovalDecisionRequest(BaseModel):
+    tenant_id: constr(strict=True, strip_whitespace=True, min_length=1, max_length=128)
+    review_sha256: constr(strict=True, min_length=64, max_length=64, regex=r"^[0-9a-f]{64}$")
+    decision: Literal["approve", "deny"]
+    reason: constr(strict=True, strip_whitespace=True, max_length=2000) = ""
+
+    class Config:
+        extra = "forbid"
+
+
 class ResumeAgentRunRequest(BaseModel):
     tenant_id: str
     role: str = "agent"
@@ -88,6 +110,13 @@ class AskAIRequest(BaseModel):
     tenant_id: str = Field(min_length=1, max_length=128)
     query: str = Field(min_length=1, max_length=8_000)
     max_tokens: int = Field(default=512, ge=1, le=4096)
+
+
+class KnowledgeActionRequest(BaseModel):
+    tenant_id: str = Field(min_length=1, max_length=128)
+    answer_request_id: str = Field(min_length=1, max_length=36)
+    goal: str = Field(min_length=1, max_length=8000)
+    budget: float = Field(default=0, ge=0, le=1_000_000_000)
 
 
 class PolicyProposalRequest(BaseModel):
@@ -246,6 +275,15 @@ def create_app(
             require_postgresql(
                 getattr(core_store, "database_url", None), "AI core database"
             )
+            validate_production_api_configuration(
+                selected_runtime.store.database_url,
+                ai_store.database_url,
+                core_store.database_url,
+                dispatcher=selected_execution_dispatcher,
+                auto_dispatcher=isinstance(
+                    selected_execution_dispatcher, CeleryExecutionDispatcher
+                ),
+            )
         try:
             selected_runtime.store.initialize()
             if is_production():
@@ -308,6 +346,7 @@ def create_app(
     if policy_opa_client is not None:
         app.state.ai_core.policy.opa_client = policy_opa_client
     app.state.execution_dispatcher = selected_execution_dispatcher
+    app.state.model_approvals = ModelApprovalStore(selected_runtime.store)
 
     @app.middleware("http")
     async def trace_request(request: Request, call_next):
@@ -336,11 +375,11 @@ def create_app(
         principal = selected_principal_resolver(request)
         if inspect.isawaitable(principal):
             principal = await principal
-        if isinstance(principal, AgentPrincipal):
-            return principal
         if isinstance(principal, dict):
-            return AgentPrincipal.parse_obj(principal)
-        raise HTTPException(status_code=503, detail="trusted principal is unavailable")
+            principal = AgentPrincipal.parse_obj(principal)
+        if not isinstance(principal, AgentPrincipal):
+            raise HTTPException(status_code=503, detail="trusted principal is unavailable")
+        return principal
 
     async def authorize(
         request: Request, tenant_id: str, action: str, actor: Optional[str] = None
@@ -492,6 +531,61 @@ def create_app(
                 type(exc).__name__,
             )
             raise HTTPException(status_code=503, detail="AI workflow is unavailable") from exc
+
+    @app.post("/ai/actions", tags=["ai-workflows"])
+    async def create_knowledge_action(
+        request: Request, body: KnowledgeActionRequest
+    ) -> dict[str, Any]:
+        await authorize(request, body.tenant_id, "ai_generate")
+        await authorize(request, body.tenant_id, "execute")
+        if not body.goal.strip():
+            raise HTTPException(status_code=422, detail="action goal must not be empty")
+        provenance = app.state.ai_workflow.data_store.get_knowledge_answer(
+            body.tenant_id, body.answer_request_id
+        )
+        if provenance is None:
+            raise HTTPException(status_code=404, detail="knowledge answer not found")
+        if not provenance["citations"]:
+            raise HTTPException(status_code=422, detail="knowledge answer has no citations")
+        try:
+            run = app.state.agent_runtime.create_run(
+                tenant_id=body.tenant_id,
+                goal=body.goal,
+                budget=body.budget,
+                knowledge_context=provenance,
+            )
+            app.state.ai_core.record_agent_event(
+                body.tenant_id, run.run_id, "create", "created"
+            )
+            return _run_summary(run)
+        except AgentRuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/ai/actions/{run_id}", tags=["ai-workflows"])
+    async def get_knowledge_action(
+        request: Request, run_id: str, tenant_id: str
+    ) -> dict[str, Any]:
+        await authorize(request, tenant_id, "read")
+        runtime = app.state.agent_runtime
+        try:
+            run = runtime.get_run(run_id, tenant_id)
+            evidence = runtime.list_evidence(run_id, tenant_id)
+        except AgentRuntimeError as exc:
+            raise HTTPException(status_code=404, detail="knowledge action not found") from exc
+        context = next((item.metadata for item in evidence if item.kind == "knowledge_action"), None)
+        if context is None:
+            raise HTTPException(status_code=404, detail="knowledge action not found")
+        return {
+            "run": _run_summary(run),
+            "plan": run.plan.dict() if run.plan else None,
+            "knowledge": context,
+            "approvals": [
+                approval.dict()
+                for approval in runtime.list_approvals(
+                    tenant_id, "pending", limit=100, run_id=run_id
+                )
+            ],
+        }
 
     @app.get("/operator/ai/usage", tags=["ai-workflows"])
     async def list_ai_usage(
@@ -907,6 +1001,74 @@ def create_app(
             )
         ]
 
+    @app.post("/models/approvals", tags=["models"], status_code=201)
+    async def create_model_approval(
+        request: Request, body: CreateModelApprovalRequest
+    ) -> dict[str, Any]:
+        principal = await resolve_principal(request)
+        actor = principal.principal_id
+        if not actor or not actor.strip() or len(actor) > 255:
+            raise HTTPException(status_code=503, detail="trusted requester identity is unavailable")
+        await authorize(request, body.tenant_id, "model_approval_create", actor)
+        return app.state.model_approvals.create(
+            body.tenant_id, body.model_name, body.artifact_sha256,
+            body.evaluation_sha256, actor,
+        )
+
+    @app.get("/models/approvals", tags=["models"])
+    async def list_model_approvals(
+        request: Request, tenant_id: str = Query(min_length=1, max_length=128),
+        limit: int = Query(default=50, ge=1, le=100),
+        offset: int = Query(default=0, ge=0),
+    ) -> list[dict[str, Any]]:
+        await authorize(request, tenant_id, "model_approval_read")
+        return app.state.model_approvals.list_pending(tenant_id, limit, offset)
+
+    @app.get("/models/approvals/{approval_id}", tags=["models"])
+    async def get_model_approval(
+        request: Request, approval_id: str, tenant_id: str = Query(min_length=1, max_length=128)
+    ) -> dict[str, Any]:
+        await authorize(request, tenant_id, "model_approval_read")
+        approval = app.state.model_approvals.get(tenant_id, approval_id)
+        if approval is None:
+            raise HTTPException(status_code=404, detail="model approval not found")
+        return approval
+
+    @app.post("/models/approvals/{approval_id}/decision", tags=["models"])
+    async def decide_model_approval(
+        request: Request, approval_id: str, body: ModelApprovalDecisionRequest
+    ) -> dict[str, Any]:
+        principal = await resolve_principal(request)
+        actor = principal.principal_id
+        if not actor or not actor.strip() or len(actor) > 255:
+            raise HTTPException(status_code=503, detail="trusted approver identity is unavailable")
+        await authorize(request, body.tenant_id, "model_approval_decide", actor)
+        if body.decision == "deny" and not body.reason:
+            raise HTTPException(status_code=422, detail="denial reason is required")
+        try:
+            return app.state.model_approvals.decide(
+                body.tenant_id, approval_id, body.review_sha256,
+                actor, body.decision, body.reason,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ModelApprovalConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/agent/approvals/{approval_id}", tags=["agentic"])
+    async def review_agent_approval(
+        request: Request, approval_id: str, tenant_id: str
+    ) -> dict[str, Any]:
+        await authorize(request, tenant_id, "read")
+        runtime = app.state.agent_runtime
+        approval = runtime.get_approval(tenant_id, approval_id)
+        if approval is None or approval.status != "pending":
+            raise HTTPException(status_code=404, detail="pending approval not found")
+        try:
+            return runtime.approval_review(tenant_id, approval_id)
+        except AgentRuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     @app.post("/agent/approvals/{approval_id}/decision", tags=["agentic"])
     async def decide_agent_approval(
         request: Request, approval_id: str, body: ApprovalDecisionRequest
@@ -916,14 +1078,7 @@ def create_app(
             raise HTTPException(status_code=503, detail="trusted approver identity is unavailable")
         await authorize(request, body.tenant_id, "approve", principal.principal_id)
         runtime = app.state.agent_runtime
-        approval = next(
-            (
-                item
-                for item in runtime.list_approvals(body.tenant_id)
-                if item.approval_id == approval_id
-            ),
-            None,
-        )
+        approval = runtime.get_approval(body.tenant_id, approval_id)
         if approval is None or approval.status != "pending":
             raise HTTPException(status_code=404, detail="pending approval not found")
         try:

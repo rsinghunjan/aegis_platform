@@ -78,6 +78,72 @@ def test_signature_verifier_import_failure_fails_closed(monkeypatch):
     assert not evaluate_model.verify_signature("model.bin")
 
 
+@pytest.mark.parametrize(
+    ("metric", "score", "baseline", "tolerance", "status"),
+    [
+        ("accuracy", 0.8, 0.9, 0.1, "passed"),
+        ("accuracy", 0.79, 0.9, 0.1, "failed"),
+        ("rmse", 1.1, 1.0, 0.1, "passed"),
+        ("rmse", 1.11, 1.0, 0.1, "failed"),
+    ],
+)
+def test_metric_threshold_direction(tmp_path, monkeypatch, capsys, metric, score, baseline, tolerance, status):
+    from scripts import evaluate_model
+
+    artifact = tmp_path / "model.bin"
+    artifact.write_bytes(b"model")
+    monkeypatch.setattr(evaluate_model, "compute_metric", lambda *_args: score)
+    code = evaluate_model.main([
+        "--artifact-path", str(artifact), "--metric", metric,
+        "--baseline", str(baseline), "--tolerance", str(tolerance),
+    ])
+    assert code == (0 if status == "passed" else 2)
+    assert json.loads(capsys.readouterr().out)["status"] == status
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--metric", "unknown"],
+        ["--baseline", "nan"],
+        ["--tolerance", "inf"],
+        ["--tolerance", "-1"],
+    ],
+)
+def test_invalid_evaluation_parameters_fail_before_loading_model(tmp_path, monkeypatch, capsys, args):
+    from scripts import evaluate_model
+
+    artifact = tmp_path / "model.bin"
+    artifact.write_bytes(b"model")
+    monkeypatch.setattr(
+        evaluate_model, "compute_metric",
+        lambda *_args: pytest.fail("invalid inputs must not load a model"),
+    )
+    assert evaluate_model.main(["--artifact-path", str(artifact), *args]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "error"
+
+
+def test_nonfinite_score_and_placeholder_torch_evaluation_fail_closed(tmp_path, monkeypatch, capsys):
+    from scripts import evaluate_model
+
+    artifact = tmp_path / "model.bin"
+    artifact.write_bytes(b"model")
+    monkeypatch.setattr(evaluate_model, "compute_metric", lambda *_args: float("nan"))
+    assert evaluate_model.main(["--artifact-path", str(artifact)]) == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "error"
+    with pytest.raises(ValueError, match="real labeled evaluation"):
+        evaluate_model.evaluate_torch(str(artifact), None, "label", "accuracy")
+    monkeypatch.setattr(
+        evaluate_model, "download_mlflow_artifact",
+        lambda *_args: pytest.fail("disabled Torch evaluation must not fetch artifacts"),
+    )
+    assert evaluate_model.main([
+        "--mode", "torch", "--mlflow-run-id", "run", "--mlflow-artifact-path", "model",
+    ]) == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "error"
+
+
 def test_synthetic_reference_trains_and_evaluates_held_out_data(tmp_path):
     import joblib
     import pandas as pd

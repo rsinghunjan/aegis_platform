@@ -183,7 +183,9 @@ def create_app(
             broker=broker_url,
             backend=result_backend or broker_url,
         )
-        selected_execution_dispatcher = CeleryExecutionDispatcher(celery_app)
+        selected_execution_dispatcher = CeleryExecutionDispatcher(
+            celery_app, queue=os.getenv("AEGIS_AGENT_QUEUE") or None
+        )
     selected_ai_workflow = ai_workflow or AIWorkflow()
     if approval_notifier is not None:
         selected_runtime.approval_notifier = approval_notifier

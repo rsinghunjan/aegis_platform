@@ -1,10 +1,11 @@
 # Production agent and AI deployment
 
-> **Not production-ready:** The Compose configuration depends on runtime
-> changes that have been reverted. In particular, the API no longer routes
-> agent tasks to the worker's `aegis-agent` queue or enforces the production
-> startup checks described by the original deployment. Restore and validate
-> those capabilities before deploying this configuration.
+> **Not production-ready:** The API does not enforce production startup
+> checks, and its built-in OIDC authorizer checks tenant membership but not
+> per-action permissions. Provide a trusted action-aware authorizer and
+> complete the environment-specific release gates below before deployment.
+> The broker must be private and accessible only to trusted publishers:
+> worker messages carry execution identity and are not independently signed.
 
 ## Single-server Docker Compose
 
@@ -25,8 +26,8 @@ Do not use the older `docker-compose.platform.yml` for this runtime.
    The environment file is ignored by Git but remains readable to the host and
    Docker administrators; use your host's secret management controls.
    Set database and broker TLS options and CA certificates for your services.
-4. Once the runtime incompatibilities above are resolved, start and inspect the
-   services:
+4. Once the authorization and other release gates above are resolved, start and
+   inspect the services:
 
    ```bash
    docker compose --env-file .env.production -f docker-compose.production.yml up -d
@@ -80,3 +81,7 @@ The Compose example uses placeholder identity endpoints and image coordinates;
 replace them for the deployment. CI and local container tests cannot verify
 external identity, provider, broker, object-store, monitoring, or signing
 credentials. Keep those as explicit environment-specific release gates.
+The `Production foundation` CI workflow tests queue routing and Compose
+rendering and checks the release image's integration dependencies. Configure it
+as a required check in branch protection if it is to gate merges; it does not
+replace the deployment-specific verification above.

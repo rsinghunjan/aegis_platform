@@ -75,6 +75,49 @@ def test_celery_dispatcher_sends_run_reference():
     assert celery.call[1][0]["run_id"] == "run-1"
 
 
+def test_api_dispatches_to_configured_worker_queue(monkeypatch, tmp_path):
+    from celery import Celery
+    from celery.contrib.testing.worker import start_worker
+    from agentic.worker import register_celery_agent_worker
+
+    monkeypatch.setenv("CELERY_BROKER_URL", "memory://")
+    monkeypatch.setenv("CELERY_RESULT_BACKEND", "cache+memory://")
+    monkeypatch.setenv("AEGIS_AGENT_QUEUE", "aegis-agent")
+    monkeypatch.setenv("AEGIS_AI_DATABASE_URL", f"sqlite:///{tmp_path / 'ai.db'}")
+    database_url = f"sqlite:///{tmp_path / 'agent.db'}"
+    api_runtime = AgentRuntime(store=AgentStore(database_url))
+    worker_runtime = AgentRuntime(store=AgentStore(database_url))
+    for runtime in (api_runtime, worker_runtime):
+        runtime.register_tool(ToolSpec(name="echo"), lambda payload: payload)
+    worker_runtime.store.initialize()
+    worker_app = Celery("test_agent_worker", broker="memory://", backend="cache+memory://")
+    register_celery_agent_worker(worker_app, AgentWorker(worker_runtime))
+    app = create_app(api_runtime, tenant_authorizer=lambda *_args: True)
+
+    with start_worker(
+        worker_app, queues=["aegis-agent"], perform_ping_check=False
+    ), TestClient(app) as client:
+        created = client.post(
+            "/agent/runs",
+            json={"tenant_id": "tenant-a", "goal": '{"tool":"echo","input":{}}'},
+        )
+        assert created.status_code == 200
+        queued = client.post(
+            f"/agent/runs/{created.json()['run_id']}/execute",
+            json={"tenant_id": "tenant-a"},
+        )
+        assert queued.status_code == 200
+        task = app.state.execution_dispatcher.celery_app.AsyncResult(
+            queued.json()["dispatch_id"]
+        )
+        assert task.get(timeout=15)["status"] == "SUCCEEDED"
+        result = client.get(
+            f"/agent/runs/{created.json()['run_id']}",
+            params={"tenant_id": "tenant-a"},
+        )
+        assert result.json()["status"] == "SUCCEEDED"
+
+
 def test_canonical_health_and_readiness(tmp_path):
     runtime = AgentRuntime(store=AgentStore(f"sqlite:///{tmp_path / 'health.db'}"))
     with TestClient(

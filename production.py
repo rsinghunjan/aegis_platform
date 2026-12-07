@@ -9,10 +9,10 @@ import math
 import os
 from contextlib import asynccontextmanager
 import inspect
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, constr
 
 from datetime import datetime, timezone
 
@@ -36,6 +36,7 @@ from services.ai_evaluation import tuning_recommendations
 from services.prompt_eval import build_prompt_evaluator
 from services.ai_workflow import AIWorkflow, AIWorkflowError
 from services.inference.gateway import dev_providers_allowed
+from services.model_approvals import ModelApprovalConflict, ModelApprovalStore
 from services.observability.ai_metrics import CONTENT_TYPE_LATEST, render_metrics
 from services.observability.tracing import (
     get_trace_id,
@@ -71,6 +72,26 @@ class ApprovalDecisionRequest(BaseModel):
     actor: str | None = None
     decision: str
     reason: str = ""
+
+
+class CreateModelApprovalRequest(BaseModel):
+    tenant_id: constr(strict=True, strip_whitespace=True, min_length=1, max_length=128)
+    model_name: constr(strict=True, strip_whitespace=True, min_length=1, max_length=128)
+    artifact_sha256: constr(strict=True, min_length=64, max_length=64, regex=r"^[0-9a-f]{64}$")
+    evaluation_sha256: constr(strict=True, min_length=64, max_length=64, regex=r"^[0-9a-f]{64}$")
+
+    class Config:
+        extra = "forbid"
+
+
+class ModelApprovalDecisionRequest(BaseModel):
+    tenant_id: constr(strict=True, strip_whitespace=True, min_length=1, max_length=128)
+    review_sha256: constr(strict=True, min_length=64, max_length=64, regex=r"^[0-9a-f]{64}$")
+    decision: Literal["approve", "deny"]
+    reason: constr(strict=True, strip_whitespace=True, max_length=2000) = ""
+
+    class Config:
+        extra = "forbid"
 
 
 class ResumeAgentRunRequest(BaseModel):
@@ -325,6 +346,7 @@ def create_app(
     if policy_opa_client is not None:
         app.state.ai_core.policy.opa_client = policy_opa_client
     app.state.execution_dispatcher = selected_execution_dispatcher
+    app.state.model_approvals = ModelApprovalStore(selected_runtime.store)
 
     @app.middleware("http")
     async def trace_request(request: Request, call_next):
@@ -978,6 +1000,60 @@ def create_app(
                 tenant_id, status, offset, limit
             )
         ]
+
+    @app.post("/models/approvals", tags=["models"], status_code=201)
+    async def create_model_approval(
+        request: Request, body: CreateModelApprovalRequest
+    ) -> dict[str, Any]:
+        principal = await resolve_principal(request)
+        actor = principal.principal_id
+        if not actor or not actor.strip() or len(actor) > 255:
+            raise HTTPException(status_code=503, detail="trusted requester identity is unavailable")
+        await authorize(request, body.tenant_id, "model_approval_create", actor)
+        return app.state.model_approvals.create(
+            body.tenant_id, body.model_name, body.artifact_sha256,
+            body.evaluation_sha256, actor,
+        )
+
+    @app.get("/models/approvals", tags=["models"])
+    async def list_model_approvals(
+        request: Request, tenant_id: str = Query(min_length=1, max_length=128),
+        limit: int = Query(default=50, ge=1, le=100),
+        offset: int = Query(default=0, ge=0),
+    ) -> list[dict[str, Any]]:
+        await authorize(request, tenant_id, "model_approval_read")
+        return app.state.model_approvals.list_pending(tenant_id, limit, offset)
+
+    @app.get("/models/approvals/{approval_id}", tags=["models"])
+    async def get_model_approval(
+        request: Request, approval_id: str, tenant_id: str = Query(min_length=1, max_length=128)
+    ) -> dict[str, Any]:
+        await authorize(request, tenant_id, "model_approval_read")
+        approval = app.state.model_approvals.get(tenant_id, approval_id)
+        if approval is None:
+            raise HTTPException(status_code=404, detail="model approval not found")
+        return approval
+
+    @app.post("/models/approvals/{approval_id}/decision", tags=["models"])
+    async def decide_model_approval(
+        request: Request, approval_id: str, body: ModelApprovalDecisionRequest
+    ) -> dict[str, Any]:
+        principal = await resolve_principal(request)
+        actor = principal.principal_id
+        if not actor or not actor.strip() or len(actor) > 255:
+            raise HTTPException(status_code=503, detail="trusted approver identity is unavailable")
+        await authorize(request, body.tenant_id, "model_approval_decide", actor)
+        if body.decision == "deny" and not body.reason:
+            raise HTTPException(status_code=422, detail="denial reason is required")
+        try:
+            return app.state.model_approvals.decide(
+                body.tenant_id, approval_id, body.review_sha256,
+                actor, body.decision, body.reason,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ModelApprovalConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.get("/agent/approvals/{approval_id}", tags=["agentic"])
     async def review_agent_approval(

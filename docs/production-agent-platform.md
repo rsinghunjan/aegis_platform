@@ -91,7 +91,8 @@ for all selected sources and a separate injected resolver is not accepted.
 OIDC requires the verified tenant claim (`AEGIS_OIDC_TENANT_CLAIM`, default
 `tenant_id`) to contain the requested tenant and an exact `aegis:<action>` scope.
 Actions are `read`, `execute`, `approve`, `operator_read`, `ai_knowledge_write`,
-`ai_generate`, `ai_feedback`, and `ai_policy_propose`. Scopes apply to every
+`ai_generate`, `ai_feedback`, `ai_policy_propose`, `model_approval_create`,
+`model_approval_read`, and `model_approval_decide`. Scopes apply to every
 tenant in the claim; use tenant-specific tokens or an additional policy source
 when permissions differ by tenant. Configure the identity provider to issue
 only appropriate scopes, especially `aegis:approve`.
@@ -167,8 +168,22 @@ artifact and trusted evaluation evidence. A canary must be reviewed by a human
 before a separate approval can move it to full traffic; the review must include
 the actual canary metrics and deployment state. Define and review monitoring
 thresholds, rollout windows, and rollback criteria for each deployment before
-enabling this workflow. The deployment adapter, approvals, monitoring, and
-rollback are not yet implemented.
+enabling this workflow. The deployment adapter, trusted evaluation, canary
+approval, monitoring, and rollback are not yet implemented.
+
+The `/models/approvals` API records tenant-scoped human decisions bound to an
+artifact digest and an evaluation digest. The requester supplies both digests;
+the API does **not** retrieve or verify the artifact, evaluation, or signed
+evidence. Reviewers must independently inspect the evidence and use the returned
+`review_sha256` when deciding. Every response reports
+`evaluation_verified: false` and `authorizes_deployment: false`. These records
+are not release authorizations: a future release gate must verify trusted
+evaluation, enforce current policy, establish approval validity and expiration,
+and compare the exact verified artifact and evaluation before deployment. No
+endpoint consumes these decisions for promotion. Configure identity and
+authorization so only intended human reviewers can exercise
+`aegis:model_approval_decide`;
+the API records a trusted principal but cannot prove a person reviewed it.
 
 The Compose example uses placeholder identity endpoints and image coordinates;
 replace them for the deployment. CI and local container tests cannot verify

@@ -9,8 +9,9 @@ and how an operator can inspect the live posture of a running deployment.
 
 - `production.py` builds the control-plane app via `create_app(...)`. Every
   tenant-scoped route calls `authorize(request, tenant_id, action, actor)`,
-  which requires an injected `tenant_authorizer` callback. If no authorizer is
-  configured, the route **fails closed** with `503`, never `200`.
+  which requires configured OIDC action scopes, OPA, or an injected
+  `tenant_authorizer` callback. Multiple selected sources must all allow.
+  If no authorizer is configured, the route **fails closed** with `503`.
 - Identity for approvals and dispatch comes from `principal_resolver`, not
   from request-body fields. `resolve_principal` raises `503` when no trusted
   principal is available. Approval and approval-decision routes additionally
@@ -64,7 +65,7 @@ and how an operator can inspect the live posture of a running deployment.
 ## 5. Compliance-oriented reporting and operator review
 
 - Operator-only, tenant-scoped read models are mounted under `/operator/...`
-  and require the `operator_read` action in the injected `tenant_authorizer`:
+  and require the `operator_read` action in the configured authorizer:
   `/operator/agent/runs`, `/operator/agent/runs/{run_id}/timeline`,
   `/operator/agent/blocked-decisions`, `/operator/agent/evidence-summary`,
   `/operator/agent/capabilities`, `/operator/agent/capabilities/version`,
@@ -77,14 +78,13 @@ and how an operator can inspect the live posture of a running deployment.
   autonomy mode and policy version, and whether evidence anchoring is
   configured (and with which backend). This endpoint is intended for
   compliance dashboards and operator review; like every other tenant-scoped
-  route it fails closed (`503`) when no `tenant_authorizer` is configured.
+  route it fails closed (`503`) when no authorizer is configured.
 
 ## Bootable default
 
-The importable `production:app` has no authorizer or dispatcher configured.
-`/healthz` and `/readyz` work out of the box; every protected AI, agent, and
-operator/governance route fails closed with `503` until the embedding service
-supplies trusted `tenant_authorizer`, `principal_resolver`, and
-`execution_dispatcher` implementations. See the main [README](../README.md)
-and [`docs/agentic_runtime.md`](agentic_runtime.md) for the full state machine
-and configuration reference.
+Without identity or dispatcher configuration, protected routes fail closed.
+Production startup requires authorization, a trusted principal resolver, and
+an execution dispatcher. See the
+[production deployment guide](production-agent-platform.md) and
+[`docs/agentic_runtime.md`](agentic_runtime.md)
+for configuration and remaining release gates.

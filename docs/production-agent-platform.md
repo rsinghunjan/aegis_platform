@@ -1,10 +1,10 @@
 # Production agent and AI deployment
 
-> **Not production-ready:** The Compose configuration depends on runtime
-> changes that have been reverted. In particular, the API no longer routes
-> agent tasks to the worker's `aegis-agent` queue or enforces the production
-> startup checks described by the original deployment. Restore and validate
-> those capabilities before deploying this configuration.
+> **Not production-ready:** Complete the environment-specific release gates
+> below before deployment. Prompt management and routing changes are disabled
+> in production because their state is not tenant-isolated.
+> The broker must be private and accessible only to trusted publishers:
+> worker messages carry execution identity and are not independently signed.
 
 ## Single-server Docker Compose
 
@@ -12,6 +12,9 @@
 worker from the same release image. It uses external PostgreSQL, Redis, OIDC,
 and model services; it does not provision them or provide high availability.
 Do not use the older `docker-compose.platform.yml` for this runtime.
+The [EKS, RDS and ElastiCache foundation](../infra/terraform/eks-foundation/README.md)
+prepares infrastructure only; it does not deploy this application or satisfy
+the release gates below.
 
 1. Build and publish the root `Dockerfile` image, including a trusted
    `AEGIS_AGENT_TOOL_MODULE` if agent runs need tools. Register the same tools
@@ -25,8 +28,18 @@ Do not use the older `docker-compose.platform.yml` for this runtime.
    The environment file is ignored by Git but remains readable to the host and
    Docker administrators; use your host's secret management controls.
    Set database and broker TLS options and CA certificates for your services.
-4. Once the runtime incompatibilities above are resolved, start and inspect the
-   services:
+4. Configure the authorization sources described below. A custom authorizer
+   requires an application entry point calling `create_app` with a trusted
+   `tenant_authorizer`; include it in the image and override the Compose API
+   command to run `uvicorn your_module:app --host 0.0.0.0 --port 8000`.
+   Startup also requires a trusted principal resolver, an execution dispatcher,
+   PostgreSQL agent, AI and AI-core stores, and
+   disabled development providers. When using Celery, set the same nonempty
+   `AEGIS_AGENT_QUEUE` on API and worker and configure the worker to consume it.
+   Startup initializes the application schemas, so the database identity needs
+   the required schema permissions. Coordinate migrations before scaling.
+5. Once authorization and the other release gates above are resolved, start and
+   inspect the services:
 
    ```bash
    docker compose --env-file .env.production -f docker-compose.production.yml up -d
@@ -48,6 +61,36 @@ zero. Set both to the current model/provider rates to make persisted usage
 estimates meaningful. These values support attribution; they are not a hard
 provider-side spend cap. Configure hard usage limits with the model provider and
 cloud account as well.
+
+## Authorization
+
+Set `AEGIS_AUTHORIZATION_SOURCES` to one or more of `oidc`, `opa`, and `custom`,
+comma-separated. Every selected source must explicitly allow the request;
+denials return 403 and policy-service failures return 503. If unset, an injected
+custom authorizer is used, otherwise configured OIDC is used. Missing sources
+fail production startup. The `custom` source requires an injected
+`tenant_authorizer`; a trusted principal resolver is always required in
+production. When `oidc` is selected, the OIDC resolver supplies the principal
+for all selected sources and a separate injected resolver is not accepted.
+
+OIDC requires the verified tenant claim (`AEGIS_OIDC_TENANT_CLAIM`, default
+`tenant_id`) to contain the requested tenant and an exact `aegis:<action>` scope.
+Actions are `read`, `execute`, `approve`, `operator_read`, `ai_knowledge_write`,
+`ai_generate`, `ai_feedback`, and `ai_policy_propose`. Scopes apply to every
+tenant in the claim; use tenant-specific tokens or an additional policy source
+when permissions differ by tenant. Configure the identity provider to issue
+only appropriate scopes, especially `aegis:approve`.
+
+For `opa`, set `AEGIS_AUTHORIZATION_OPA_URL` to an HTTPS OPA decision endpoint
+(loopback HTTP is allowed for a local sidecar). Optionally set
+`AEGIS_AUTHORIZATION_OPA_TOKEN` and `AEGIS_AUTHORIZATION_OPA_TIMEOUT_SECONDS`.
+The POST body is `{"input":{"tenant_id":"...","action":"...","principal":{...}}}`;
+the principal contains the trusted ID, role, environment and scopes, not the
+bearer token. OPA must return `{"result":true}` or `{"result":false}`.
+The policy must enforce both tenant membership and action permissions when OPA
+is used alone. Resource IDs are not supplied, so resource-specific authorization
+requires an application-provided authorizer. Review and test the deployed OPA
+policy; a configured endpoint alone does not establish a safe policy.
 
 ## Verifying the deployment
 
@@ -80,3 +123,7 @@ The Compose example uses placeholder identity endpoints and image coordinates;
 replace them for the deployment. CI and local container tests cannot verify
 external identity, provider, broker, object-store, monitoring, or signing
 credentials. Keep those as explicit environment-specific release gates.
+The `Production foundation` CI workflow tests queue routing and Compose
+rendering and checks the release image's integration dependencies. Configure it
+as a required check in branch protection if it is to gate merges; it does not
+replace the deployment-specific verification above.

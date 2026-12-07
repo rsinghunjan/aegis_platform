@@ -40,4 +40,8 @@ Quick usage (dev)
 
 The modules intentionally leave provider configuration to the overlay (so you can swap cloud providers).
 See the sample modules for required variables and outputs.
+
+For the separate private AWS EKS foundation, see
+[`eks-foundation/README.md`](eks-foundation/README.md). It is not connected to
+this legacy skeleton and does not deploy the application.
 infra/terraform/README.md

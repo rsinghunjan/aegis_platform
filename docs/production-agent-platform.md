@@ -1,9 +1,10 @@
 # Production agent and AI deployment
 
-> **Not production-ready:** The API does not enforce production startup
-> checks, and its built-in OIDC authorizer checks tenant membership but not
-> per-action permissions. Provide a trusted action-aware authorizer and
-> complete the environment-specific release gates below before deployment.
+> **Not production-ready:** The built-in OIDC authorizer checks tenant
+> membership but not per-action permissions. Production startup requires an
+> injected action-aware authorizer; the example Compose API entry point does
+> not provide one and will refuse to start. Complete the environment-specific
+> release gates below before deployment.
 > The broker must be private and accessible only to trusted publishers:
 > worker messages carry execution identity and are not independently signed.
 
@@ -26,8 +27,18 @@ Do not use the older `docker-compose.platform.yml` for this runtime.
    The environment file is ignored by Git but remains readable to the host and
    Docker administrators; use your host's secret management controls.
    Set database and broker TLS options and CA certificates for your services.
-4. Once the authorization and other release gates above are resolved, start and
-   inspect the services:
+4. Supply an application entry point that calls `create_app` with a trusted
+   action-aware `tenant_authorizer`. The default `production:app` will refuse
+   to start in production. Include the entry point in the image and override
+   the Compose API command to run `uvicorn your_module:app --host 0.0.0.0
+   --port 8000`. Startup also requires a trusted principal resolver,
+   an execution dispatcher, PostgreSQL agent, AI and AI-core stores, and
+   disabled development providers. When using Celery, set the same nonempty
+   `AEGIS_AGENT_QUEUE` on API and worker and configure the worker to consume it.
+   Startup initializes the application schemas, so the database identity needs
+   the required schema permissions. Coordinate migrations before scaling.
+5. Once authorization and the other release gates above are resolved, start and
+   inspect the services using the custom application entry point:
 
    ```bash
    docker compose --env-file .env.production -f docker-compose.production.yml up -d

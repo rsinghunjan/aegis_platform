@@ -17,7 +17,11 @@ from pydantic import BaseModel, Field
 from datetime import datetime, timezone
 
 from ai_core import AICore, AIQuotaExceeded, anomaly
-from agentic.deployment import create_configured_agent_runtime
+from agentic.deployment import (
+    create_configured_agent_runtime,
+    is_production,
+    require_postgresql,
+)
 from agentic.identity import OIDCTenantIdentity
 from agentic.runtime import AgentRuntime, AgentRuntimeError, AgentStore
 from agentic.worker import (
@@ -29,6 +33,7 @@ from services import feedback_loop, regression_sets
 from services.ai_evaluation import tuning_recommendations
 from services.prompt_eval import build_prompt_evaluator
 from services.ai_workflow import AIWorkflow, AIWorkflowError
+from services.inference.gateway import dev_providers_allowed
 from services.observability.ai_metrics import CONTENT_TYPE_LATEST, render_metrics
 from services.observability.tracing import (
     get_trace_id,
@@ -192,13 +197,46 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        if is_production():
+            if dev_providers_allowed():
+                raise RuntimeError(
+                    "development AI providers are not allowed in production"
+                )
+            if not callable(tenant_authorizer) or not callable(
+                selected_principal_resolver
+            ):
+                raise RuntimeError(
+                    "production requires an action-aware tenant authorizer "
+                    "and trusted principal resolver"
+                )
+            if not callable(
+                getattr(
+                    selected_execution_dispatcher,
+                    "dispatch",
+                    selected_execution_dispatcher,
+                )
+            ):
+                raise RuntimeError("production requires an agent execution dispatcher")
+            if isinstance(selected_execution_dispatcher, CeleryExecutionDispatcher):
+                if not selected_execution_dispatcher.queue:
+                    raise RuntimeError("production requires AEGIS_AGENT_QUEUE")
+            require_postgresql(selected_runtime.store.database_url, "agent database")
+            ai_store = getattr(selected_ai_workflow, "data_store", None)
+            require_postgresql(getattr(ai_store, "database_url", None), "AI database")
+            core_store = app.state.ai_core.observability.store
+            require_postgresql(
+                getattr(core_store, "database_url", None), "AI core database"
+            )
         try:
             selected_runtime.store.initialize()
+            if is_production():
+                ai_store.initialize()
+                core_store.initialize()
         except Exception as exc:
-            logger.exception("Aegis runtime database initialization failed")
+            logger.exception("Aegis database initialization failed")
             raise RuntimeError(
-                "Aegis database is unavailable; configure AEGIS_AGENT_DATABASE_URL "
-                "or DATABASE_URL and install the matching SQLAlchemy database driver"
+                "Aegis database initialization failed; check the configured databases, "
+                "database drivers, schema permissions and pgvector extension"
             ) from exc
         anchor_task = None
         if selected_runtime.evidence_anchor_backend is not None:
@@ -347,8 +385,17 @@ def create_app(
     @app.get("/readyz", tags=["health"])
     def readyz() -> dict[str, str]:
         try:
-            with app.state.agent_runtime.store.engine.connect() as connection:
-                connection.exec_driver_sql("SELECT 1")
+            stores = [app.state.agent_runtime.store]
+            if is_production():
+                stores.extend(
+                    [
+                        app.state.ai_workflow.data_store,
+                        app.state.ai_core.observability.store,
+                    ]
+                )
+            for store in stores:
+                with store.engine.connect() as connection:
+                    connection.exec_driver_sql("SELECT 1")
         except Exception as exc:
             logger.warning("Aegis readiness check failed: %s", type(exc).__name__)
             raise HTTPException(status_code=503, detail="database unavailable") from exc

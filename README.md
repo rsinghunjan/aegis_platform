@@ -72,7 +72,10 @@ The importable `production:app` is a bootable default with no authorizer or
 dispatcher configured: health/readiness work, while protected AI/agent requests
 fail closed. Production integrations must construct the app with trusted
 authorization, and configure an execution dispatcher and worker to run agent
-tools.
+tools. In production mode, startup requires an explicitly injected
+action-aware authorizer, a principal resolver, a dispatcher, PostgreSQL
+stores, and disabled development providers; the default `production:app`
+does not satisfy these requirements.
 
 `POST /agent/runs` only creates a durable run. Execution is queued separately
 through `/agent/runs/{run_id}/execute` using the injected

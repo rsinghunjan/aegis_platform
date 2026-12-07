@@ -138,12 +138,13 @@ HTTP 503.
 
 ## Configuration reference
 
-The default `production:app` requires no environment variables to boot. It has
-no trusted tenant authorizer or execution dispatcher by default, however, so
-protected AI/agent requests fail closed until an embedding application supplies
-them. A `principal_resolver` should also be supplied when operations require a
-trusted actor identity, including approval decisions. No request-body tenant,
-role, scope, or actor value substitutes for these trusted integrations.
+The default `production:app` has no action-aware tenant authorizer by default.
+Protected AI/agent requests fail closed without an authorizer, and production
+startup requires an embedding application to inject one along with a trusted
+principal resolver and execution dispatcher. No request-body tenant, role,
+scope, or actor value substitutes for these trusted integrations. See the
+[production deployment guide](production-agent-platform.md) for startup checks
+and remaining release gates.
 
 | Setting | Default / requirement | Purpose |
 | --- | --- | --- |

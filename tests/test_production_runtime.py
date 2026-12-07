@@ -1,8 +1,10 @@
 import asyncio
 import time
 
+import pytest
 from fastapi.testclient import TestClient
 
+from agentic.deployment import validate_worker_configuration
 from agentic.runtime import AgentRuntime, AgentStore, ToolSpec
 from agentic.worker import (
     AgentExecutionMessage,
@@ -125,6 +127,100 @@ def test_canonical_health_and_readiness(tmp_path):
     ) as client:
         assert client.get("/healthz").json() == {"status": "ok"}
         assert client.get("/readyz").json() == {"status": "ready"}
+
+
+def test_production_requires_action_aware_authorizer(monkeypatch, tmp_path):
+    runtime = AgentRuntime(store=AgentStore(f"sqlite:///{tmp_path / 'guard.db'}"))
+    app = create_app(runtime)
+    monkeypatch.setenv("AEGIS_ENV", "production")
+    monkeypatch.setenv("AEGIS_ALLOW_DEV_PROVIDERS", "false")
+
+    with pytest.raises(RuntimeError, match="action-aware tenant authorizer"):
+        with TestClient(app):
+            pass
+
+
+@pytest.mark.parametrize(
+    ("dev_providers", "dispatcher", "error"),
+    [
+        ("true", CollectingDispatcher(), "development AI providers"),
+        ("false", None, "execution dispatcher"),
+        ("false", CollectingDispatcher(), "PostgreSQL agent database"),
+    ],
+)
+def test_production_rejects_unsafe_api_configuration(
+    monkeypatch, tmp_path, dev_providers, dispatcher, error
+):
+    runtime = AgentRuntime(store=AgentStore(f"sqlite:///{tmp_path / 'guard.db'}"))
+    app = create_app(
+        runtime,
+        tenant_authorizer=lambda *_args: True,
+        principal_resolver=lambda _request: AgentPrincipal(principal_id="operator"),
+        execution_dispatcher=dispatcher,
+    )
+    monkeypatch.setenv("AEGIS_ENV", "production")
+    monkeypatch.setenv("AEGIS_ALLOW_DEV_PROVIDERS", dev_providers)
+    with pytest.raises(RuntimeError, match=error):
+        with TestClient(app):
+            pass
+
+
+def test_production_initializes_and_checks_all_configured_databases(monkeypatch, tmp_path):
+    from sqlalchemy import event
+
+    monkeypatch.setenv("AEGIS_AI_DATABASE_URL", f"sqlite:///{tmp_path / 'ai.db'}")
+    runtime = AgentRuntime(store=AgentStore(f"sqlite:///{tmp_path / 'agent.db'}"))
+    app = create_app(
+        runtime,
+        tenant_authorizer=lambda *_args: True,
+        principal_resolver=lambda _request: AgentPrincipal(principal_id="operator"),
+        execution_dispatcher=CollectingDispatcher(),
+    )
+    stores = [
+        runtime.store,
+        app.state.ai_workflow.data_store,
+        app.state.ai_core.observability.store,
+    ]
+    engines = [store.engine for store in stores]
+    initialized = []
+    for store in stores:
+        monkeypatch.setattr(store, "database_url", "postgresql://db/aegis")
+        monkeypatch.setattr(store, "initialize", lambda: initialized.append(True))
+    monkeypatch.setenv("AEGIS_ENV", "production")
+    monkeypatch.setenv("AEGIS_ALLOW_DEV_PROVIDERS", "false")
+
+    with TestClient(app) as client:
+        assert len(initialized) == 3
+        assert client.get("/readyz").status_code == 200
+
+        def fail_query(*_args):
+            raise RuntimeError("AI database unavailable")
+
+        event.listen(engines[1], "before_cursor_execute", fail_query)
+        try:
+            assert client.get("/readyz").status_code == 503
+        finally:
+            event.remove(engines[1], "before_cursor_execute", fail_query)
+
+
+@pytest.mark.parametrize(
+    ("database_url", "broker", "queue", "error"),
+    [
+        ("sqlite:///worker.db", "memory://", "agent", "PostgreSQL"),
+        ("postgresql://db/aegis", "", "agent", "CELERY_BROKER_URL"),
+        ("postgresql://db/aegis", "memory://", "", "AEGIS_AGENT_QUEUE"),
+    ],
+)
+def test_production_worker_rejects_missing_shared_configuration(
+    monkeypatch, database_url, broker, queue, error
+):
+    monkeypatch.setenv("AEGIS_ENV", "production")
+    monkeypatch.setenv("CELERY_BROKER_URL", broker)
+    monkeypatch.setenv("AEGIS_AGENT_QUEUE", queue)
+    runtime = AgentRuntime(store=AgentStore(database_url))
+
+    with pytest.raises(RuntimeError, match=error):
+        validate_worker_configuration(runtime)
 
 
 def test_legacy_api_flag_does_not_mount_routes(monkeypatch, tmp_path):

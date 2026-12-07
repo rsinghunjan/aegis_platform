@@ -241,6 +241,29 @@ socket into a Kubernetes workload as a shortcut. A Kubernetes execution adapter,
 gVisor runtime configuration, secure report handoff, signing service, workload
 identities, and their live isolation and access tests are all still required.
 
+The planned Kubernetes adapter will stream model bytes and features directly
+over an authenticated Kubernetes API connection instead of storing them in
+Kubernetes objects. The evaluator image includes an experimental
+`services.kubernetes_model_sandbox_runner` entrypoint: it reads one UTF-8 JSON
+request terminated by a newline, bounded to 16 MiB including the newline, then
+returns the existing sandbox response without waiting for stdin to close. The
+request has the existing `payload` and `environment` structure; it requires an
+empty environment and only `model` and `features` payload fields. A future
+supervisor must keep labels, slices, and credentials outside the inference
+container. This entrypoint alone does not
+provide an API connection, network isolation, or authenticated execution
+evidence. The supervisor must bound response size and runtime and clean up
+abandoned executions; the cluster must enforce the required network isolation.
+The model's output and stderr may contain sensitive feature data;
+protect and limit access to Kubernetes logs and stream captures.
+
+The planned signer may rely on the Kubernetes control plane and independently
+verified worker nodes for run identity and runtime configuration, provided
+their administration and workload access are restricted. It must independently
+authenticate the run and report, not sign a caller's unverified claims. A
+configured `RuntimeClass` or an image reference alone does not prove that the
+intended isolated runtime and image actually executed.
+
 ### Planned model release controls
 
 The initial production use cases are incident prioritization, knowledge-answer

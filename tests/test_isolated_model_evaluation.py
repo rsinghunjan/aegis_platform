@@ -238,3 +238,50 @@ def test_sandbox_runner_loads_a_locally_generated_benign_model(tmp_path):
              "PYTHONDONTWRITEBYTECODE": "1", "OPENBLAS_NUM_THREADS": "1"},
     )
     assert json.loads(result.stdout)["result"] == {"predictions": ["high", "high"]}
+
+
+def test_kubernetes_runner_responds_without_waiting_for_stdin_to_close(tmp_path):
+    model = DummyClassifier(strategy="constant", constant="high").fit([[1], [2]], ["low", "high"])
+    buffer = io.BytesIO()
+    joblib.dump(model, buffer)
+    request = {
+        "payload": {"model": base64.b64encode(buffer.getvalue()).decode(), "features": [[1.0], [3.0]]},
+        "environment": {},
+    }
+    root = Path(__file__).resolve().parents[1]
+    with subprocess.Popen(
+        [sys.executable, "-m", "services.kubernetes_model_sandbox_runner"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env={"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(root), "HOME": str(tmp_path),
+             "PYTHONDONTWRITEBYTECODE": "1", "OPENBLAS_NUM_THREADS": "1"},
+    ) as process:
+        try:
+            process.stdin.write(encode(request) + b"\n")
+            process.stdin.flush()
+            assert process.wait(timeout=30) == 0, process.stderr.read().decode()
+            assert json.loads(process.stdout.read())["result"] == {"predictions": ["high", "high"]}
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+
+@pytest.mark.parametrize("frame", [
+    b'{"payload":{"model":"","features":[]},"environment":{}}',
+    b'{"payload":{"model":"","features":[]},"environment":{"TOKEN":"secret"}}\n',
+    b'{"payload":{"model":"","features":[],"labels":[]},"environment":{}}\n',
+    b'{"payload":{"model":"","features":[]},"environment":{},"environment":{}}\n',
+    b'{"payload":{"model":"","features":[NaN]},"environment":{}}\n',
+    b"\xff\n",
+    pytest.param(b"x" * (16 * 1024 * 1024) + b"\n", id="oversized"),
+])
+def test_kubernetes_runner_rejects_invalid_frames_before_loading_model(tmp_path, frame):
+    root = Path(__file__).resolve().parents[1]
+    result = subprocess.run(
+        [sys.executable, "-m", "services.kubernetes_model_sandbox_runner"],
+        input=frame, capture_output=True, timeout=30,
+        env={"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(root), "HOME": str(tmp_path),
+             "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    assert result.returncode != 0
+    assert b"invalid inference request" in result.stderr

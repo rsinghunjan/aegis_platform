@@ -13,16 +13,20 @@ import shutil
 import sys
 
 
-def main() -> None:
-    if len(sys.argv) != 2 or ":" not in sys.argv[1]:
+def main(entrypoint: str | None = None, request_stream=None) -> None:
+    if entrypoint is None:
+        if len(sys.argv) != 2:
+            raise SystemExit("expected module:function")
+        entrypoint = sys.argv[1]
+    if ":" not in entrypoint:
         raise SystemExit("expected module:function")
-    module_name, function_name = sys.argv[1].split(":", 1)
+    module_name, function_name = entrypoint.split(":", 1)
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", module_name) or not re.fullmatch(
         r"[A-Za-z_][A-Za-z0-9_]*", function_name
     ):
         raise SystemExit("invalid module:function")
 
-    request = json.load(sys.stdin)
+    request = json.load(sys.stdin if request_stream is None else request_stream)
     if not isinstance(request, dict) or not isinstance(
         request.get("environment"), dict
     ):

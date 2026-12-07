@@ -151,6 +151,7 @@ and remaining release gates.
 | `AEGIS_AGENT_DATABASE_URL` | `sqlite:///./aegis_agent.db` | Agent runtime database; takes precedence over `DATABASE_URL`. |
 | `DATABASE_URL` | Agent runtime fallback: `sqlite:///./aegis_agent.db`; memory fallback when its own URL is unset: `sqlite:///./aegis_memory.db` | Compatibility database URL. Set service-specific URLs when agent and memory stores should differ. |
 | `AEGIS_MEMORY_DATABASE_URL` | `DATABASE_URL`, then `sqlite:///./aegis_memory.db` | Optional persistent conversation-memory database. |
+| `AEGIS_AGENT_QUEUE` | Unset (Celery default queue) | Queue for the automatically configured Celery agent dispatcher; workers must consume the same queue. Does not change an injected dispatcher. |
 | `AEGIS_AUTONOMY_MODE` | `autonomous-for-low-risk` | One of `disabled`, `advisory`, `supervised`, or `autonomous-for-low-risk`. |
 | `AEGIS_AUTONOMY_ENABLED` | `true` | Global autonomy kill switch; `false` disables autonomous execution. |
 | `AEGIS_APPROVAL_SLA_SECONDS` | `3600` | Approval expiration interval in seconds. |

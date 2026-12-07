@@ -193,6 +193,9 @@ correlation, provider-specific price catalogs, exact (transactional) budget
 enforcement, model evaluation pipelines, and automated feedback loops
 remain follow-on work.
 
+For a local, non-production example of training and evaluating a classifier,
+see the [synthetic classifier reference](../examples/synthetic_classifier/README.md).
+
 ## AI-native defaults and controls
 
 Real models are required: startup fails without a configured provider. The echo provider and

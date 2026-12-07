@@ -76,3 +76,50 @@ def test_signature_verifier_import_failure_fails_closed(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "api.model_signing", None)
     assert not evaluate_model.verify_signature("model.bin")
+
+
+def test_synthetic_reference_trains_and_evaluates_held_out_data(tmp_path):
+    import joblib
+    import pandas as pd
+    from sklearn.dummy import DummyClassifier
+
+    model_path = tmp_path / "model.joblib"
+    trained = subprocess.run(
+        [sys.executable, "examples/synthetic_classifier/train.py", "--output", str(model_path)],
+        capture_output=True, text=True,
+    )
+    assert trained.returncode == 0, trained.stderr
+    args = [
+        "--artifact-path", str(model_path), "--mode", "sklearn", "--metric", "accuracy",
+        "--baseline", "0.90", "--test-data", "examples/synthetic_classifier/evaluation.csv",
+    ]
+    evaluated = run_eval(args)
+    assert evaluated.returncode == 0, evaluated.stderr
+    result = json.loads(evaluated.stdout)
+    assert result["status"] == "passed"
+    assert result["score"] >= 0.90
+    assert result["artifact_sha256"] == hashlib.sha256(model_path.read_bytes()).hexdigest()
+
+    data = pd.read_csv("examples/synthetic_classifier/train.csv")
+    held_out = pd.read_csv("examples/synthetic_classifier/evaluation.csv")
+    assert set(zip(data.feature_a, data.feature_b)).isdisjoint(
+        zip(held_out.feature_a, held_out.feature_b)
+    )
+    for frame in (data, held_out):
+        assert (frame.label == (frame.feature_a + frame.feature_b > 0).astype(int)).all()
+
+    original = model_path.read_bytes()
+    duplicate = subprocess.run(
+        [sys.executable, "examples/synthetic_classifier/train.py", "--output", str(model_path)],
+        capture_output=True, text=True,
+    )
+    assert duplicate.returncode != 0
+    assert model_path.read_bytes() == original
+
+    weak_model = DummyClassifier(strategy="constant", constant=0).fit(
+        data[["feature_a", "feature_b"]], data["label"]
+    )
+    joblib.dump(weak_model, model_path)
+    rejected = run_eval(args)
+    assert rejected.returncode == 2, rejected.stderr
+    assert json.loads(rejected.stdout)["status"] == "failed"

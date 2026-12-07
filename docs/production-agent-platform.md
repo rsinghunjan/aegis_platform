@@ -133,10 +133,21 @@ policy; a configured endpoint alone does not establish a safe policy.
 8. The signed-promotion workflow is intentionally blocked until trusted isolated
    evaluation, artifact-specific approval and attestation verification exist.
    Do not enable production promotion before those controls are implemented.
-   Configure the GitHub `model-promotion` environment with required reviewers,
-   `MLFLOW_TRACKING_URI` and `AEGIS_BASE_URL` variables, and the required
-   operator/signing secrets. Verify a signed promotion and audit artifact before
-   enabling production promotion.
+   The existing legacy workflow's local signing keys and GitHub environment
+   approval are not a substitute for these controls.
+
+The `aegis_signing.kms_attestation` module provides a DSSE signing and
+verification primitive for in-toto payload bytes using an explicitly pinned
+AWS KMS asymmetric key ARN and `RSASSA_PSS_SHA_256`. Use an RSA KMS
+`SIGN_VERIFY` key, workload identity, and separately scoped signing and
+verification IAM permissions; do not grant signing permission to evaluation
+jobs running untrusted model code. The module is not wired to promotion or
+deployment. A valid signature authenticates the bytes and key only: it does
+not validate the statement, artifact digest, evaluator isolation, data, policy,
+tenant, approval, or deployment target. A future release gate must validate
+all of those independently and guard against replay before trusting the
+evidence. The KMS key, IAM configuration, and live integration have not been
+verified.
 
 The Compose example uses placeholder identity endpoints and image coordinates;
 replace them for the deployment. CI and local container tests cannot verify

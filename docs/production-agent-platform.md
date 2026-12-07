@@ -216,14 +216,35 @@ reviewed evaluation policies and thresholds must be specific to the use case.
 See [classifier data collection](classifier-data-collection.md). The synthetic
 reference data cannot authorize a production release.
 
-The planned KServe target uses a dedicated namespace for each tenant, selected
-from trusted server-side configuration rather than a caller-supplied namespace.
+The planned KServe target uses Knative serverless mode and a dedicated
+namespace for each tenant, selected from trusted server-side configuration
+rather than a caller-supplied namespace.
 Namespace isolation also requires appropriate Kubernetes RBAC, network, storage,
 and workload-identity controls; a namespace by itself is not a complete security
 boundary. Releases require tenant-scoped human approval bound to the exact
 artifact and trusted evaluation evidence. A canary must be reviewed by a human
 before a separate approval can move it to full traffic; the review must include
-the actual canary metrics and deployment state. Define and review monitoring
+the actual canary metrics and deployment state. KServe routes the first revision
+of a service 100% of its traffic, so this adapter must refuse a rollout unless
+an independently verified, approved stable revision already exists. Bootstrap
+of an initial stable revision is not implemented.
+
+Model artifacts are planned to come from versioned Amazon S3 objects. A future
+trusted fetcher must request the exact approved bucket, key, and version ID,
+verify the downloaded artifact's SHA-256 before serving, and use tenant-scoped
+workload identity and storage permissions. A versioned bucket or a KServe
+`storageUri` alone does not establish that the approved version was fetched or
+that its contents match the approved digest. The in-memory
+`services.s3_model_artifacts.read_verified_model_version` helper requests an
+exact, non-null S3 version and expected bucket owner, enforces a caller-supplied
+size limit, and verifies the returned version and digest. The caller must take
+the bucket, key, version, owner, digest, and size limit from trusted
+tenant-authorized configuration and grant only the needed `s3:GetObjectVersion`
+permissions. This helper is not wired to KServe; the
+serving fetcher and its isolation from untrusted model code have not been
+implemented.
+
+Define and review monitoring
 thresholds, rollout windows, and rollback criteria for each deployment before
 enabling this workflow. The deployment adapter, trusted evaluation, canary
 approval, monitoring, and rollback are not yet implemented.

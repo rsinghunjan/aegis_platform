@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 import argparse
+import hashlib
 import json
 import logging
 import math
@@ -7,6 +8,8 @@ import os
 import sys
 from pathlib import Path
 from typing import Optional
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 logger = logging.getLogger(__name__)
 
@@ -34,15 +37,21 @@ def verify_signature(candidate_path: str) -> bool:
     try:
         from api.model_signing import verify_model_artifact
     except Exception:
-        logger.info(
-            "No api.model_signing.verify_model_artifact available; skipping verification"
-        )
-        return True
+        logger.exception("Model signature verifier is unavailable")
+        return False
     try:
         return bool(verify_model_artifact(candidate_path))
     except Exception:
         logger.exception("Signature verification raised error")
         return False
+
+
+def artifact_sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as artifact:
+        for chunk in iter(lambda: artifact.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def evaluate_sklearn(
@@ -145,13 +154,16 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         if artifact_path.startswith("s3://"):
             artifact_path = download_s3_artifact(artifact_path, os.getcwd())
+        digest = artifact_sha256(artifact_path)
         if args.verify_signature and not verify_signature(artifact_path):
             raise ValueError("artifact signature verification failed")
 
         score = compute_metric(
             args.mode, artifact_path, args.test_data, args.label_col, args.metric
         )
-        result.update({"artifact_path": artifact_path, "score": score})
+        if artifact_sha256(artifact_path) != digest:
+            raise ValueError("artifact changed during evaluation")
+        result.update({"artifact_path": artifact_path, "artifact_sha256": digest, "score": score})
         result["status"] = (
             "passed" if score + args.tolerance >= args.baseline else "failed"
         )

@@ -47,7 +47,9 @@ def policy_for(data):
     return EvaluationPolicy(
         tenant_id="tenant-a", model_name="incident-priority",
         dataset_sha256=hashlib.sha256(data).hexdigest(),
-        evaluator_image_sha256=IMAGE_DIGEST, signing_key_arn=KEY_ARN, max_age_seconds=3600,
+        evaluator_image_sha256=IMAGE_DIGEST, signing_key_arn=KEY_ARN,
+        kubernetes_namespace="tenant-a-evaluation", kubernetes_runtime_class="gvisor",
+        max_age_seconds=3600,
         metrics=(
             MetricRequirement("accuracy", "overall", "minimum", "0.66", 3),
             MetricRequirement("accuracy", "critical", "minimum", "0.50", 2),
@@ -108,14 +110,24 @@ def test_report_is_compatible_with_signed_evidence_validator(dataset, monkeypatc
             "evaluator_image_sha256": policy.evaluator_image_sha256,
             "policy_sha256": policy.sha256(), "run_id": "run-1",
             "report_sha256": hashlib.sha256(result.report_bytes).hexdigest(),
-            "completed_at": "2026-12-07T00:00:00Z",
+            "completed_at": "2026-12-07T00:00:01Z",
+            "execution": {
+                "namespace": policy.kubernetes_namespace,
+                "pod_uid": "11111111-1111-1111-1111-111111111111",
+                "runtime_class": policy.kubernetes_runtime_class,
+                "node_name": "worker-a",
+                "image_id": IMAGE,
+                "container_id": "containerd://test",
+                "started_at": "2026-12-07T00:00:00Z",
+                "finished_at": "2026-12-07T00:00:01Z",
+            },
         },
     }
     verifier = KMSAttestation(object(), KEY_ARN)
     monkeypatch.setattr(verifier, "verify", lambda _envelope: encode(statement))
     claims = validate_evaluation_claims(
         {}, result.report_bytes, artifact_sha256=result.artifact_sha256,
-        policy=policy, verifier=verifier, now=now,
+        policy=policy, verifier=verifier, now=now.replace(second=1),
     )
     assert claims.report_sha256 == hashlib.sha256(result.report_bytes).hexdigest()
 

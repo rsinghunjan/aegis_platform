@@ -57,7 +57,9 @@ def signer():
 def policy():
     return EvaluationPolicy(
         tenant_id="tenant-a", model_name="incident-priority", dataset_sha256="b" * 64,
-        evaluator_image_sha256="c" * 64, signing_key_arn=KEY_ARN, max_age_seconds=3600,
+        evaluator_image_sha256="c" * 64, signing_key_arn=KEY_ARN,
+        kubernetes_namespace="tenant-a-evaluation", kubernetes_runtime_class="gvisor",
+        max_age_seconds=3600,
         metrics=(
             MetricRequirement("accuracy", "overall", "minimum", "0.90", 100),
             MetricRequirement("under-prioritization", "critical", "maximum", "0.05", 20),
@@ -92,6 +94,16 @@ def issue(signer, policy, report_bytes, *, mutate=None):
             "report_sha256": hashlib.sha256(report_bytes).hexdigest(),
             "run_id": "evaluation-1",
             "completed_at": "2026-12-07T03:00:00Z",
+            "execution": {
+                "namespace": policy.kubernetes_namespace,
+                "pod_uid": "11111111-1111-1111-1111-111111111111",
+                "runtime_class": policy.kubernetes_runtime_class,
+                "node_name": "worker-a",
+                "image_id": "registry.example/evaluator@sha256:" + policy.evaluator_image_sha256,
+                "container_id": "containerd://test",
+                "started_at": "2026-12-07T02:59:58Z",
+                "finished_at": "2026-12-07T02:59:59Z",
+            },
         },
     }
     if mutate:
@@ -115,6 +127,8 @@ def test_validates_signed_claims_report_and_both_threshold_directions(signer, po
     assert claims.report_sha256 == hashlib.sha256(report_bytes).hexdigest()
     assert claims.policy_sha256 == policy.sha256()
     assert claims.completed_at == NOW
+    assert claims.kubernetes_namespace == policy.kubernetes_namespace
+    assert claims.kubernetes_runtime_class == policy.kubernetes_runtime_class
     assert validate(signer, policy, envelope, report_bytes, now=NOW + timedelta(seconds=3600))
 
 
@@ -127,8 +141,28 @@ def test_validates_signed_claims_report_and_both_threshold_directions(signer, po
 ])
 def test_signed_claims_must_match_trusted_policy(signer, policy, report, field, value):
     report_bytes = encode(report)
-    envelope = issue(signer, policy, report_bytes, mutate=lambda statement: statement["predicate"].update({field: value}))
+    envelope = issue(
+        signer, policy, report_bytes,
+        mutate=lambda statement: statement["predicate"].update({field: value}),
+    )
     with pytest.raises(EvaluationEvidenceError, match="trusted policy"):
+        validate(signer, policy, envelope, report_bytes)
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("namespace", "tenant-b-evaluation"),
+    ("runtime_class", "runc"),
+    ("image_id", "registry.example/evaluator@sha256:" + "d" * 64),
+    ("pod_uid", ""),
+    ("finished_at", "2026-12-07T03:00:02Z"),
+])
+def test_execution_evidence_must_match_policy_and_completion(signer, policy, report, field, value):
+    report_bytes = encode(report)
+    envelope = issue(
+        signer, policy, report_bytes,
+        mutate=lambda statement: statement["predicate"]["execution"].update({field: value}),
+    )
+    with pytest.raises(EvaluationEvidenceError, match="execution"):
         validate(signer, policy, envelope, report_bytes)
 
 

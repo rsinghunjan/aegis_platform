@@ -27,6 +27,8 @@ def policy():
         dataset_sha256=hashlib.sha256(DATASET).hexdigest(),
         evaluator_image_sha256=IMAGE_DIGEST,
         signing_key_arn="arn:aws:kms:us-east-1:123456789012:key/example",
+        kubernetes_namespace="tenant-a-evaluation",
+        kubernetes_runtime_class="gvisor",
         max_age_seconds=3600,
         metrics=(MetricRequirement("accuracy", "overall", "minimum", "0.5", 2),),
     )
@@ -41,6 +43,7 @@ import os
 import pathlib
 import sys
 import time
+from datetime import datetime, timezone, timedelta
 
 root = pathlib.Path(os.environ["FAKE_KUBE_STATE"])
 mode = os.environ.get("FAKE_KUBE_MODE", "")
@@ -59,6 +62,12 @@ if args[0] == "create":
         pod["spec"]["containers"][0]["env"] = [{"name": "TOKEN", "value": "injected"}]
     if mode == "inject_volume":
         pod["spec"]["containers"][0]["volumeMounts"][0]["subPath"] = "other"
+    if mode == "extra_volume":
+        pod["spec"]["volumes"].append({"name": "injected", "secret": {"secretName": "credential"}})
+    if mode == "extra_mount":
+        pod["spec"]["containers"][0]["volumeMounts"].append({
+            "name": "injected", "mountPath": "/var/run/secrets",
+        })
     if mode == "sidecar":
         pod["spec"]["containers"].append({"name": "sidecar", "image": "untrusted"})
     if mode == "host_network":
@@ -79,7 +88,13 @@ elif args[0] == "get":
         digest = "c" * 64
     completed = (root / "attached").exists()
     failed = mode == "failed"
-    state = {"terminated": {"exitCode": 1 if failed else 0}} if completed else {"running": {}}
+    now = datetime.now(timezone.utc)
+    state = {"terminated": {
+        "exitCode": 1 if failed else 0,
+        "startedAt": (now - timedelta(seconds=1)).isoformat().replace("+00:00", "Z"),
+        "finishedAt": now.isoformat().replace("+00:00", "Z"),
+    }} if completed else {"running": {}}
+    pod["spec"]["nodeName"] = "worker-a"
     pod["status"] = {
         "phase": ("Failed" if failed else "Succeeded") if completed else "Running",
         "containerStatuses": [{
@@ -159,6 +174,8 @@ def test_streams_inference_and_scores_outside_pod(supervisor, policy, tmp_path):
 @pytest.mark.parametrize(("mode", "error"), [
     ("inject_env", "kubernetes_pod_spec_changed"),
     ("inject_volume", "kubernetes_pod_spec_changed"),
+    ("extra_volume", "kubernetes_pod_spec_changed"),
+    ("extra_mount", "kubernetes_pod_spec_changed"),
     ("sidecar", "kubernetes_pod_spec_changed"),
     ("host_network", "kubernetes_pod_spec_changed"),
     ("wrong_uid", "kubernetes_pod_identity_changed"),
@@ -173,7 +190,10 @@ def test_rejects_bad_pod_or_output_and_cleans_up(supervisor, policy, tmp_path, m
         asyncio.run(_evaluate(supervisor, policy))
     assert (tmp_path / "delete.json").exists()
     assert not (tmp_path / "pod.json").exists()
-    if mode in {"inject_env", "inject_volume", "sidecar", "host_network", "wrong_uid", "wrong_image"}:
+    if mode in {
+        "inject_env", "inject_volume", "extra_volume", "extra_mount", "sidecar",
+        "host_network", "wrong_uid", "wrong_image",
+    }:
         assert not (tmp_path / "request.json").exists()
 
 

@@ -10,6 +10,8 @@ import json
 import logging
 import sys
 import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 from agentic.oci_sandbox import GVisorSandboxExecutor, SandboxExecutionError, parse_sandbox_response
@@ -20,6 +22,36 @@ from services.model_evaluation_evidence import EvaluationPolicy
 logger = logging.getLogger(__name__)
 _MAX_API_OUTPUT = 1024 * 1024
 _MAX_RESULT = 1024 * 1024
+
+
+@dataclass(frozen=True)
+class KubernetesExecutionEvidence:
+    namespace: str
+    pod_uid: str
+    runtime_class: str
+    node_name: str
+    image_id: str
+    container_id: str
+    started_at: datetime
+    finished_at: datetime
+
+
+@dataclass(frozen=True)
+class KubernetesInferenceResult:
+    predictions: list[Any]
+    evidence: KubernetesExecutionEvidence
+
+
+def _timestamp(value: Any) -> datetime:
+    if not isinstance(value, str) or not value.endswith("Z"):
+        raise SandboxExecutionError("kubernetes_pod_status_invalid")
+    try:
+        parsed = datetime.fromisoformat(value[:-1] + "+00:00")
+    except ValueError as exc:
+        raise SandboxExecutionError("kubernetes_pod_status_invalid") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise SandboxExecutionError("kubernetes_pod_status_invalid")
+    return parsed.astimezone(timezone.utc)
 
 
 def _contains(actual: Any, expected: Any) -> bool:
@@ -63,9 +95,10 @@ def _check_pod(pod: Any, expected: dict[str, Any], uid: str) -> None:
     security = spec["securityContext"]
     if set(security) - {"runAsNonRoot", "runAsUser", "runAsGroup", "seccompProfile"}:
         raise SandboxExecutionError("kubernetes_pod_spec_changed")
-    if not _contains(spec.get("volumes"), wanted["volumes"]):
+    volumes = spec.get("volumes")
+    if not isinstance(volumes, list) or len(volumes) != 1 or not _contains(volumes, wanted["volumes"]):
         raise SandboxExecutionError("kubernetes_pod_spec_changed")
-    if set(spec["volumes"][0]) != {"name", "emptyDir"}:
+    if set(volumes[0]) != {"name", "emptyDir"}:
         raise SandboxExecutionError("kubernetes_pod_spec_changed")
     containers = spec.get("containers")
     if not isinstance(containers, list) or len(containers) != 1 or not isinstance(containers[0], dict):
@@ -81,9 +114,12 @@ def _check_pod(pod: Any, expected: dict[str, Any], uid: str) -> None:
         "readinessProbe", "startupProbe", "workingDir", "volumeDevices",
     )):
         raise SandboxExecutionError("kubernetes_pod_spec_changed")
-    if not _contains(container.get("volumeMounts"), expected_container["volumeMounts"]):
+    mounts = container.get("volumeMounts")
+    if not isinstance(mounts, list) or len(mounts) != 1 or not _contains(
+        mounts, expected_container["volumeMounts"],
+    ):
         raise SandboxExecutionError("kubernetes_pod_spec_changed")
-    if set(container["volumeMounts"][0]) != {"name", "mountPath"}:
+    if set(mounts[0]) != {"name", "mountPath"}:
         raise SandboxExecutionError("kubernetes_pod_spec_changed")
     if not _contains(container.get("resources"), expected_container["resources"]):
         raise SandboxExecutionError("kubernetes_pod_spec_changed")
@@ -154,6 +190,11 @@ class KubernetesModelSupervisor:
         self.policy = policy
         self.context = context
         self.kubectl = kubectl
+        if (
+            namespace != policy.kubernetes_namespace
+            or runtime_class != policy.kubernetes_runtime_class
+        ):
+            raise SandboxExecutionError("Kubernetes configuration does not match trusted policy")
 
     async def _command(
         self, *args: str, data: bytes | None = None,
@@ -303,7 +344,10 @@ class KubernetesModelSupervisor:
                     break
                 await asyncio.sleep(0.25)
             result, _usage = parse_sandbox_response(output)
-            return result
+            return KubernetesInferenceResult(
+                predictions=result["predictions"],
+                evidence=self._execution_evidence(pod, uid),
+            )
         finally:
             if uid is not None:
                 had_error = sys.exc_info()[0] is not None
@@ -319,3 +363,31 @@ class KubernetesModelSupervisor:
                 logger.warning(
                     "kubernetes_inference_creation_uncertain namespace=%s pod=%s", self.namespace, name,
                 )
+
+    def _execution_evidence(self, pod: dict[str, Any], uid: str) -> KubernetesExecutionEvidence:
+        metadata, spec, status = pod["metadata"], pod["spec"], pod["status"]
+        phase, state = _status(pod, self.policy.evaluator_image_sha256)
+        container = status["containerStatuses"][0]
+        terminated = state.get("terminated")
+        if (
+            phase != "Succeeded" or not isinstance(terminated, dict)
+            or type(terminated.get("exitCode")) is not int or terminated["exitCode"] != 0
+            or not isinstance(spec.get("nodeName"), str) or not spec["nodeName"]
+            or not isinstance(container.get("containerID"), str) or not container["containerID"]
+            or metadata.get("uid") != uid
+        ):
+            raise SandboxExecutionError("kubernetes_execution_evidence_invalid")
+        started = _timestamp(terminated.get("startedAt"))
+        finished = _timestamp(terminated.get("finishedAt"))
+        if started > finished:
+            raise SandboxExecutionError("kubernetes_execution_evidence_invalid")
+        return KubernetesExecutionEvidence(
+            namespace=self.namespace,
+            pod_uid=uid,
+            runtime_class=self.runtime_class,
+            node_name=spec["nodeName"],
+            image_id=container["imageID"],
+            container_id=container["containerID"],
+            started_at=started,
+            finished_at=finished,
+        )

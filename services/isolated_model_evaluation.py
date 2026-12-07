@@ -17,9 +17,11 @@ from typing import Any
 
 from agentic.oci_sandbox import GVisorSandboxExecutor
 from agentic.runtime import ToolSpec
-from services.kubernetes_model_supervisor import KubernetesModelSupervisor
 from services.model_evaluation_evidence import (
     MAX_REPORT_BYTES, EvaluationEvidenceError, EvaluationPolicy, parse_evaluation_json,
+)
+from services.kubernetes_model_supervisor import (
+    KubernetesExecutionEvidence, KubernetesInferenceResult, KubernetesModelSupervisor,
 )
 
 
@@ -49,6 +51,7 @@ class EvaluationResult:
     dataset_sha256: str
     policy_sha256: str
     report_bytes: bytes
+    execution_evidence: KubernetesExecutionEvidence | None = None
 
 
 def _label(value: Any) -> bool:
@@ -194,16 +197,29 @@ async def evaluate_classifier(
     except asyncio.TimeoutError as exc:
         raise IsolatedEvaluationError("model evaluation timed out") from exc
     if (
-        not isinstance(result, dict) or set(result) != {"predictions"}
-        or not isinstance(result["predictions"], list)
-        or len(result["predictions"]) != len(labels)
-        or any(not _label(value) or value not in allowed for value in result["predictions"])
+        isinstance(result, KubernetesInferenceResult)
+        and not isinstance(result.evidence, KubernetesExecutionEvidence)
     ):
         raise IsolatedEvaluationError("invalid sandbox predictions")
-    report_bytes = _report(labels, slices, result["predictions"], policy)
+    if isinstance(result, KubernetesInferenceResult):
+        predictions = result.predictions
+        execution_evidence = result.evidence
+    elif isinstance(result, dict) and set(result) == {"predictions"}:
+        predictions = result["predictions"]
+        execution_evidence = None
+    else:
+        raise IsolatedEvaluationError("invalid sandbox predictions")
+    if (
+        not isinstance(predictions, list)
+        or len(predictions) != len(labels)
+        or any(not _label(value) or value not in allowed for value in predictions)
+    ):
+        raise IsolatedEvaluationError("invalid sandbox predictions")
+    report_bytes = _report(labels, slices, predictions, policy)
     return EvaluationResult(
         artifact_sha256=artifact_sha256,
         dataset_sha256=policy.dataset_sha256,
         policy_sha256=policy.sha256(),
         report_bytes=report_bytes,
+        execution_evidence=execution_evidence,
     )

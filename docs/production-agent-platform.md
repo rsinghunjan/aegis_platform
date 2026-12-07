@@ -157,31 +157,37 @@ verified.
 `services.model_evaluation_evidence` additionally checks a signed in-toto
 evaluation statement and report against a separately supplied, immutable
 per-tenant/model policy. The policy pins the dataset digest, evaluator image
-digest, KMS key, freshness limit, and required per-slice metric thresholds and
-sample counts. The verifier checks the candidate digest, exact report digest,
-and each threshold; it rejects missing, stale, malformed, or conflicting
-evidence. The candidate digest must be computed from the actual artifact bytes
+digest, KMS key, Kubernetes namespace and runtime class, freshness limit, and
+required per-slice metric thresholds and sample counts. The verifier checks the
+candidate digest, exact report digest, Kubernetes execution fields and each
+threshold; it rejects missing, stale, malformed, or conflicting evidence. The
+candidate digest must be computed from the actual artifact bytes
 by trusted code and rechecked at deployment. Policies must be reviewed and
 loaded from trusted server configuration, never supplied by a promotion caller.
 
 The signed DSSE payload is an in-toto v1 statement with exactly one subject:
 the policy's model name and the candidate SHA-256. Its predicate type is
-`https://github.com/rsinghunjan/aegis_platform/attestations/model-evaluation/v1`;
+`https://github.com/rsinghunjan/aegis_platform/attestations/model-evaluation/v2`;
 the predicate contains
 `tenant_id`, `dataset_sha256`, `evaluator_image_sha256`, `policy_sha256`,
-`report_sha256`, `run_id`, and UTC `completed_at` in second-resolution
-`YYYY-MM-DDTHH:MM:SSZ` form. `EvaluationPolicy.sha256()` hashes the canonical
-policy configuration, including decimal-string thresholds and required sample
+`report_sha256`, `run_id`, UTC `completed_at` in second-resolution
+`YYYY-MM-DDTHH:MM:SSZ` form, and an `execution` record containing the expected
+namespace and runtime class, pod UID, node name, container image ID, container
+ID, and Kubernetes start and finish timestamps. `EvaluationPolicy.sha256()`
+hashes the canonical policy configuration, including the expected Kubernetes
+namespace and runtime class, decimal-string thresholds, and required sample
 counts. The separately supplied report is UTF-8 JSON with a `metrics` array;
 each entry has `name`, `slice`, numeric `value`, and integer `samples`. Duplicate
 JSON keys or duplicate name/slice pairs are rejected. The reported statement
 digest is the SHA-256 of the signed payload bytes, not of its DSSE envelope.
 
-This validator only checks the signed claims and report. It does not prove that
-the dataset was privacy-reviewed or representative, that the claimed evaluator
-image actually ran in isolation, or that its results are truthful. A trusted
-signing service has not been implemented. The validator is not connected to
-model approval or deployment and does not unblock promotion.
+The validator checks signed claims, report thresholds, and the bound Kubernetes
+execution fields against the independently configured policy. This is
+meaningful only if the signing identity and verifier trust the control plane
+and node runtime, restrict pod administration, and prevent unauthorized use
+of the signing identity. It does not prove that the dataset was privacy-reviewed
+or representative, or protect against compromise of that infrastructure.
+Evaluation evidence is not connected to model approval or deployment.
 
 The experimental `services.isolated_model_evaluation` supervisor runs
 numeric-feature joblib classifier inference through either the Docker gVisor
@@ -193,7 +199,7 @@ JSON with `features`, `labels`, `classes`, and `slices`; its exact bytes must
 match the trusted policy's dataset digest. Ensure features cannot themselves
 reveal labels, and protect the dataset and aggregate reports under the approved
 privacy policy. Predictions are validated against the approved class list and
-are not returned by the supervisor. Accuracy is rounded down to 12 decimal
+are not returned by the evaluator. Accuracy is rounded down to 12 decimal
 places to avoid overstating results. Policies requiring other metrics fail
 closed; this evaluator does not yet cover all required use-case metrics.
 
@@ -201,9 +207,8 @@ Build `docker/Dockerfile.model-evaluator` from reviewed dependencies, verify the
 image and its supply chain, and configure its immutable, platform-specific
 digest in the reviewed policy. The Docker executor requires a preloaded image,
 gVisor `runsc`, no network, a read-only root filesystem, a non-root user and
-resource limits. The supervisor must run without signing or deployment credentials, and
-the future signer must independently authenticate the execution and report
-before signing. Docker's default runtime is not a substitute for gVisor. This
+resource limits. The ordinary API and agent worker must not receive signing or
+deployment credentials. Docker's default runtime is not a substitute for gVisor. This
 environment has not validated a real gVisor deployment; do not use this
 experimental component on sensitive data or for production release until its
 host, runtime, cleanup, data handling, and trust boundaries have been verified.
@@ -223,23 +228,23 @@ KMS operation and `RSASSA_PSS_SHA_256` on the specified key. Review the KMS
 key policy, other IAM grants and policies, and organization controls as well:
 an identity policy by itself does not establish exclusive access.
 
-The signer role must not be assigned to the evaluator, its supervisor, or
-untrusted model processes. Configure a separate evaluator identity with no
-signing, deployment, or other unnecessary credentials; prevent access to
-node-instance credentials and other workload identities. Disable automatic
+The signer role must not be assigned to the evaluator pod or untrusted model
+processes. The planned trusted evaluation service is a separate, restricted
+workload that coordinates Kubernetes inference and holds the signing identity;
+do not give that identity to the API, general agent worker, or evaluator pod.
+Configure the evaluator service account with no signing, deployment, or other
+unnecessary credentials; prevent access to node-instance credentials and other
+workload identities. Disable automatic
 service-account token mounting where it is not required, and do not annotate
 the evaluator service account with the signer role. Restrict who can create or
 modify pods, service accounts, role bindings, role trust, and key policies:
 anyone able to run a pod as the signer service account may be able to sign.
 Separate tenant identities and data access as required by the reviewed policy.
 
-These templates are not a trusted signing service. Do not attach the signing
-policy until a separately protected signer can independently authenticate the
-isolated execution and report and reject arbitrary signing requests. The Docker
+These templates are not themselves a trusted signing service. Do not attach
+the signing policy to an evaluator or general-purpose worker. The Docker
 executor invokes Docker with `runsc`; do not mount a host Docker socket into a
-Kubernetes workload as a shortcut. Kubernetes gVisor configuration, secure
-report handoff, the signing service, workload identities, and live isolation and
-access tests are still required.
+Kubernetes workload as a shortcut.
 
 The experimental Kubernetes supervisor streams model bytes and features directly
 over an authenticated Kubernetes API connection instead of storing them in
@@ -274,8 +279,10 @@ when explicitly supplied with the same trusted policy and image; it is not
 wired to an API or promotion. Restrict supervisor RBAC to the required pod
 creation, retrieval, watch, attach and deletion operations in its dedicated
 tenant namespace. Only trusted administrators may alter the namespace,
-service account, pod, node, admission controls or policies. The supervisor's
-credentials must not include signing or deployment permissions.
+service account, pod, node, admission controls or policies. General-purpose API
+and worker workloads must not receive signing or deployment permissions; only
+the dedicated trusted evaluation service is intended to hold the KMS signing
+identity described below.
 
 Deletion is asynchronous and does not by itself prove container termination.
 If creation succeeds but its response is lost, the supervisor has no trusted
@@ -283,8 +290,27 @@ UID for deletion: it logs `kubernetes_inference_creation_uncertain`, sends no
 model data, and the pod's deadline eventually stops it. Monitor and reconcile
 these pods and failed deletions. The supervisor has only been exercised with a
 simulated Kubernetes client; it has not been validated against a live cluster.
-The future signer will need independently authenticated, durable run evidence;
-it cannot rely on a deleted pod as its only source of evidence.
+
+`services.trusted_model_evaluation.TrustedModelEvaluationService` is an
+experimental signing boundary: it accepts the exact candidate and held-out
+dataset bytes, requires the Kubernetes supervisor and signer to match the
+trusted policy, verifies the returned Kubernetes run identity and image digest,
+rechecks report thresholds, then signs an in-toto DSSE statement binding the
+artifact, policy, report, and runtime evidence. A failed metric or missing
+Kubernetes execution record does not call KMS. It is not exposed through an
+API, does not consume human approvals, and grants no deployment authority.
+Deploy it only as a dedicated, separately administered workload; its identity
+needs KMS `Sign` plus narrowly scoped namespace pod access, while the inference
+pod receives neither signer credentials nor labels. Do not share its KMS
+identity with API, worker, evaluator, or model code.
+
+The service relies on the Kubernetes API and independently verified cluster
+administration and worker runtime for execution evidence. Pod `runtimeClassName`
+and reported image ID are not hardware attestations. Node/runtime verification,
+network and metadata isolation, signer workload deployment and IAM policy,
+durable evidence retention, and live end-to-end testing remain unverified.
+Consequently this signer is experimental evidence generation only and does not
+unblock model promotion.
 
 The pod specification alone cannot disable networking, prevent node credential
 access, or enforce a process limit. Before any untrusted model is run, enforce
@@ -296,12 +322,11 @@ automatic token mounting prevents an identity webhook or other credential
 injection. Kubernetes temporary volumes also do not inherit the Docker runner's
 `noexec` mount option; review and test that difference.
 
-The planned signer may rely on the Kubernetes control plane and independently
-verified worker nodes for run identity and runtime configuration, provided
-their administration and workload access are restricted. It must independently
-authenticate the run and report, not sign a caller's unverified claims. A
-configured `RuntimeClass` or an image reference alone does not prove that the
-intended isolated runtime and image actually executed.
+The experimental signer relies on the Kubernetes control plane and
+independently verified worker nodes for run identity and runtime configuration,
+provided their administration and workload access are restricted. A configured
+`RuntimeClass` or an image reference alone does not prove that the intended
+isolated runtime and image actually executed.
 
 ### Planned model release controls
 

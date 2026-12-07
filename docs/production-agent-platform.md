@@ -12,6 +12,9 @@
 worker from the same release image. It uses external PostgreSQL, Redis, OIDC,
 and model services; it does not provision them or provide high availability.
 Do not use the older `docker-compose.platform.yml` for this runtime.
+The [EKS and RDS Terraform foundation](../infra/terraform/eks-foundation/README.md)
+prepares infrastructure only; it does not deploy this application or satisfy
+the release gates below.
 
 1. Build and publish the root `Dockerfile` image, including a trusted
    `AEGIS_AGENT_TOOL_MODULE` if agent runs need tools. Register the same tools

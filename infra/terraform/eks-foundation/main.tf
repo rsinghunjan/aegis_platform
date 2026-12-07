@@ -12,9 +12,13 @@ module "vpc" {
   name = var.cluster_name
   cidr = var.vpc_cidr
 
-  azs             = var.availability_zones
-  private_subnets = [for i in range(3) : cidrsubnet(var.vpc_cidr, 4, i)]
-  public_subnets  = [for i in range(3) : cidrsubnet(var.vpc_cidr, 4, i + 3)]
+  azs                                    = var.availability_zones
+  private_subnets                        = [for i in range(3) : cidrsubnet(var.vpc_cidr, 4, i)]
+  public_subnets                         = [for i in range(3) : cidrsubnet(var.vpc_cidr, 4, i + 3)]
+  database_subnets                       = [for i in range(3) : cidrsubnet(var.vpc_cidr, 4, i + 6)]
+  create_database_subnet_route_table     = true
+  create_database_internet_gateway_route = false
+  create_database_nat_gateway_route      = false
 
   enable_dns_hostnames   = true
   enable_dns_support     = true

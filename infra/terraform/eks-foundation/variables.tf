@@ -69,3 +69,58 @@ variable "node_instance_type" {
   type        = string
   default     = "m6i.large"
 }
+
+variable "database_identifier" {
+  description = "Unique lowercase RDS instance identifier."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9-]{0,61}[a-z0-9]$", var.database_identifier)) && !strcontains(var.database_identifier, "--")
+    error_message = "database_identifier must be a valid lowercase RDS identifier."
+  }
+}
+
+variable "database_engine_version" {
+  description = "RDS PostgreSQL version supporting pgvector, verified in the target region."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[0-9]+\\.[0-9]+(\\.[0-9]+)?$", var.database_engine_version))
+    error_message = "database_engine_version must include a PostgreSQL major and minor version."
+  }
+}
+
+variable "database_instance_class" {
+  description = "RDS instance class sized for the expected workload."
+  type        = string
+
+  validation {
+    condition     = can(regex("^db\\.[a-z0-9]+\\.[a-z0-9]+$", var.database_instance_class))
+    error_message = "database_instance_class must be an RDS instance class."
+  }
+}
+
+variable "database_final_snapshot_identifier" {
+  description = "Unused RDS snapshot identifier to use if the instance is intentionally deleted."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9-]{0,253}[a-z0-9]$", var.database_final_snapshot_identifier)) && !strcontains(var.database_final_snapshot_identifier, "--")
+    error_message = "database_final_snapshot_identifier must be a valid lowercase snapshot identifier."
+  }
+}
+
+variable "database_alarm_topic_arn" {
+  description = "Existing SNS topic ARN for database operational alarms."
+  type        = string
+
+  validation {
+    condition     = can(regex("^arn:[^:]+:sns:[^:]+:[0-9]{12}:[A-Za-z0-9_-]+$", var.database_alarm_topic_arn))
+    error_message = "database_alarm_topic_arn must be an SNS topic ARN."
+  }
+
+  validation {
+    condition     = try(split(":", var.database_alarm_topic_arn)[3] == var.region, false)
+    error_message = "database_alarm_topic_arn must be in the RDS region."
+  }
+}

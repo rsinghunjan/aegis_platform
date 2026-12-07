@@ -1,10 +1,11 @@
-# Private EKS foundation
+# Private EKS and RDS foundation
 
 This reviewable Terraform stack prepares a dedicated three-AZ VPC and a private
 EKS control plane in `us-east-1`. It does not apply or deploy the application.
-It creates three NAT gateways and at least three on-demand nodes, which incur
-ongoing charges. The design includes private worker subnets, encrypted node
-volumes, EKS secrets encryption, control-plane and VPC flow logs, a cluster
+It creates three NAT gateways, at least three on-demand nodes, and a Multi-AZ
+PostgreSQL instance, which incur ongoing charges. The design includes private
+worker and database subnets, encrypted node and database volumes, EKS secrets
+encryption, 35-day RDS backups, control-plane and VPC flow logs, a cluster
 administrator access entry, and an OIDC provider for workload identities.
 
 ## Prerequisites
@@ -20,6 +21,10 @@ administrator access entry, and an OIDC provider for workload identities.
   State and plans can contain sensitive infrastructure data.
 - Review quotas, instance type, Kubernetes and add-on versions, node sizing,
   costs, and the Terraform plan before any apply.
+- Choose an RDS instance class and PostgreSQL version supported in the region
+  with pgvector available. Create an SNS topic and confirmed subscriptions for
+  database alarms. Choose an unused final snapshot identifier; update it before
+  an eventual intentional deletion if it is already in use.
 
 Initialize with a separately managed state bucket and key:
 
@@ -32,21 +37,35 @@ terraform plan -var-file=YOUR_ENVIRONMENT.tfvars
 ```
 
 Provide `cluster_name`, `kubernetes_version`, `vpc_cidr`,
-`availability_zones`, `operator_cidrs`, and `cluster_admin_role_arn` in the
+`availability_zones`, `operator_cidrs`, `cluster_admin_role_arn`,
+`database_identifier`, `database_engine_version`, `database_instance_class`,
+`database_final_snapshot_identifier`, and `database_alarm_topic_arn` in the
 environment's tfvars. Do not commit credentials or state. The S3 backend uses
 encryption and lockfiles; the bucket must already exist and the runner needs
 permissions to read and write both the state and lock objects.
+
+RDS manages the master password in Secrets Manager; only its secret ARN is
+exported. Do not use the master user as the application's runtime identity.
+Provision separately scoped migration and application users, configure secret
+delivery and rotation, enable pgvector, and verify PostgreSQL client certificate
+validation (`sslmode=verify-full` with the correct RDS CA). The security group
+allows port 5432 from the EKS node security group: this is not per-pod or
+per-tenant isolation. Add and verify narrower workload network controls.
+RDS deletion protection and Terraform `prevent_destroy` help prevent accidental
+deletion; removing the resource block also removes the Terraform safeguard.
 
 ## Release boundaries
 
 This is not a production deployment or release approval. It does not configure
 VPN/Direct Connect, DNS forwarding, Kubernetes network policies, ingress, the
-API and worker workloads, a secret manager, PostgreSQL, Redis, backup/restore,
-monitoring/alerting, image signing, or deployment approvals. The node role
-currently carries the VPC CNI policy; move that permission to a dedicated
-workload identity before production. Restrict workload egress and verify tenant
-isolation. Provision and exercise the missing services and release gates before
-deploying. The existing Helm chart is not wired to this stack.
+API and worker workloads, application secret delivery, Redis, restore drills,
+comprehensive monitoring/alerting, image signing, or deployment approvals.
+The RDS CPU and free-space alarms require an operational SNS subscription and
+are not comprehensive monitoring. The node role currently carries the VPC CNI
+policy; move that permission to a dedicated workload identity before production.
+Restrict workload egress and verify tenant isolation. Exercise backups and
+restores and establish recovery objectives before release. The existing Helm
+chart is not wired to this stack.
 
 Offline configuration checks, after downloading providers and modules:
 

@@ -149,6 +149,27 @@ all of those independently and guard against replay before trusting the
 evidence. The KMS key, IAM configuration, and live integration have not been
 verified.
 
+### Planned model release controls
+
+The initial production use cases are incident prioritization, knowledge-answer
+reliability, and model-evaluation failure classification. Representative,
+privacy-reviewed datasets still need to be collected for all three; their
+reviewed evaluation policies and thresholds must be specific to the use case.
+See [classifier data collection](classifier-data-collection.md). The synthetic
+reference data cannot authorize a production release.
+
+The planned KServe target uses a dedicated namespace for each tenant, selected
+from trusted server-side configuration rather than a caller-supplied namespace.
+Namespace isolation also requires appropriate Kubernetes RBAC, network, storage,
+and workload-identity controls; a namespace by itself is not a complete security
+boundary. Releases require tenant-scoped human approval bound to the exact
+artifact and trusted evaluation evidence. A canary must be reviewed by a human
+before a separate approval can move it to full traffic; the review must include
+the actual canary metrics and deployment state. Define and review monitoring
+thresholds, rollout windows, and rollback criteria for each deployment before
+enabling this workflow. The deployment adapter, approvals, monitoring, and
+rollback are not yet implemented.
+
 The Compose example uses placeholder identity endpoints and image coordinates;
 replace them for the deployment. CI and local container tests cannot verify
 external identity, provider, broker, object-store, monitoring, or signing

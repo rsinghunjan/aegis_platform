@@ -74,7 +74,7 @@ def build_inference_pod(
                     "capabilities": {"drop": ["ALL"]},
                 },
                 "resources": {
-                    "requests": {"cpu": "1", "memory": "1Gi"},
+                    "requests": {"cpu": "1", "memory": "1Gi", "ephemeral-storage": "64Mi"},
                     "limits": {"cpu": "1", "memory": "1Gi", "ephemeral-storage": "64Mi"},
                 },
                 "volumeMounts": [{"name": "tmp", "mountPath": "/tmp"}],

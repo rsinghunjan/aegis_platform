@@ -184,8 +184,9 @@ signing service has not been implemented. The validator is not connected to
 model approval or deployment and does not unblock promotion.
 
 The experimental `services.isolated_model_evaluation` supervisor runs
-numeric-feature joblib classifier inference in the existing gVisor executor,
-then computes per-slice accuracy outside the model process. It passes only model
+numeric-feature joblib classifier inference through either the Docker gVisor
+executor or the Kubernetes supervisor described below, then computes per-slice
+accuracy outside the model process. It passes only model
 bytes and features into the sandbox, not labels, class lists, slice membership,
 signing credentials, or deployment credentials. The dataset is bounded UTF-8
 JSON with `features`, `labels`, `classes`, and `slices`; its exact bytes must
@@ -198,9 +199,9 @@ closed; this evaluator does not yet cover all required use-case metrics.
 
 Build `docker/Dockerfile.model-evaluator` from reviewed dependencies, verify the
 image and its supply chain, and configure its immutable, platform-specific
-digest in the reviewed policy. The executor requires a preloaded image, gVisor
-`runsc`, no network, a read-only root filesystem, a non-root user and resource
-limits. The supervisor must run without signing or deployment credentials, and
+digest in the reviewed policy. The Docker executor requires a preloaded image,
+gVisor `runsc`, no network, a read-only root filesystem, a non-root user and
+resource limits. The supervisor must run without signing or deployment credentials, and
 the future signer must independently authenticate the execution and report
 before signing. Docker's default runtime is not a substitute for gVisor. This
 environment has not validated a real gVisor deployment; do not use this
@@ -234,26 +235,23 @@ Separate tenant identities and data access as required by the reviewed policy.
 
 These templates are not a trusted signing service. Do not attach the signing
 policy until a separately protected signer can independently authenticate the
-isolated execution and report and reject arbitrary signing requests. The current
-experimental supervisor invokes Docker with `runsc`; it is not a Kubernetes Job
-adapter and does not use a Kubernetes `RuntimeClass`. Do not mount a host Docker
-socket into a Kubernetes workload as a shortcut. A Kubernetes execution adapter,
-gVisor runtime configuration, secure report handoff, signing service, workload
-identities, and their live isolation and access tests are all still required.
+isolated execution and report and reject arbitrary signing requests. The Docker
+executor invokes Docker with `runsc`; do not mount a host Docker socket into a
+Kubernetes workload as a shortcut. Kubernetes gVisor configuration, secure
+report handoff, the signing service, workload identities, and live isolation and
+access tests are still required.
 
-The planned Kubernetes adapter will stream model bytes and features directly
+The experimental Kubernetes supervisor streams model bytes and features directly
 over an authenticated Kubernetes API connection instead of storing them in
 Kubernetes objects. The evaluator image includes an experimental
 `services.kubernetes_model_sandbox_runner` entrypoint: it reads one UTF-8 JSON
 request terminated by a newline, bounded to 16 MiB including the newline, then
 returns the existing sandbox response without waiting for stdin to close. The
 request has the existing `payload` and `environment` structure; it requires an
-empty environment and only `model` and `features` payload fields. A future
-supervisor must keep labels, slices, and credentials outside the inference
-container. This entrypoint alone does not
-provide an API connection, network isolation, or authenticated execution
-evidence. The supervisor must bound response size and runtime and clean up
-abandoned executions; the cluster must enforce the required network isolation.
+empty environment and only `model` and `features` payload fields. The
+supervisor keeps labels, slices, and credentials outside the inference
+container. This entrypoint alone does not provide network isolation or
+authenticated execution evidence. The cluster must enforce network isolation.
 The model's output and stderr may contain sensitive feature data;
 protect and limit access to Kubernetes logs and stream captures.
 
@@ -264,8 +262,29 @@ non-root identity, read-only root filesystem, dropped capabilities, resource
 limits, and disabled automatic service-account token mounting. It puts no model
 or dataset bytes into the pod specification. Namespace, service account,
 runtime class, and policy must come from trusted server configuration, with
-namespace access restricted per tenant. The function does not implement a
-supervisor or verify the cluster, runtime, admission mutations, node, or image.
+namespace access restricted per tenant. The function does not verify the
+cluster, runtime, admission mutations, node, or image.
+
+`services.kubernetes_model_supervisor.KubernetesModelSupervisor` uses a trusted
+local `kubectl` binary and explicitly configured context to create and inspect
+a single-use pod, attach a bounded request, and retrieve bounded output. It
+checks the admitted pod, UID, image ID, container status and exit code, then
+requests deletion with a UID precondition. `evaluate_classifier` can use it
+when explicitly supplied with the same trusted policy and image; it is not
+wired to an API or promotion. Restrict supervisor RBAC to the required pod
+creation, retrieval, watch, attach and deletion operations in its dedicated
+tenant namespace. Only trusted administrators may alter the namespace,
+service account, pod, node, admission controls or policies. The supervisor's
+credentials must not include signing or deployment permissions.
+
+Deletion is asynchronous and does not by itself prove container termination.
+If creation succeeds but its response is lost, the supervisor has no trusted
+UID for deletion: it logs `kubernetes_inference_creation_uncertain`, sends no
+model data, and the pod's deadline eventually stops it. Monitor and reconcile
+these pods and failed deletions. The supervisor has only been exercised with a
+simulated Kubernetes client; it has not been validated against a live cluster.
+The future signer will need independently authenticated, durable run evidence;
+it cannot rely on a deleted pod as its only source of evidence.
 
 The pod specification alone cannot disable networking, prevent node credential
 access, or enforce a process limit. Before any untrusted model is run, enforce

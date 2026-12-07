@@ -19,6 +19,48 @@ class SandboxExecutionError(RuntimeError):
     """Raised when an isolated tool execution cannot complete safely."""
 
 
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON field")
+        result[key] = value
+    return result
+
+
+def parse_sandbox_response(stdout: bytes) -> tuple[Any, dict[str, Any]]:
+    try:
+        response = json.loads(
+            stdout,
+            object_pairs_hook=_unique_object,
+            parse_constant=lambda _value: (_ for _ in ()).throw(
+                ValueError("non-finite JSON number")
+            ),
+        )
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise SandboxExecutionError("sandbox_output_not_json") from exc
+    if (
+        not isinstance(response, dict)
+        or set(response) != {"result", "resource_usage"}
+        or not isinstance(response["resource_usage"], dict)
+    ):
+        raise SandboxExecutionError("sandbox_output_invalid")
+    usage = response["resource_usage"]
+    if set(usage) != {
+        "cpu_seconds",
+        "memory_peak_bytes",
+        "disk_used_bytes",
+    } or any(
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+        for value in usage.values()
+    ):
+        raise SandboxExecutionError("sandbox_resource_usage_invalid")
+    return response["result"], usage
+
+
 class GVisorSandboxExecutor:
     def __init__(
         self,
@@ -140,34 +182,7 @@ class GVisorSandboxExecutor:
                 raise SandboxExecutionError(
                     f"sandbox_execution_failed:{process.returncode}"
                 )
-            try:
-                response = json.loads(
-                    stdout,
-                    parse_constant=lambda _value: (_ for _ in ()).throw(
-                        ValueError("non-finite JSON number")
-                    ),
-                )
-            except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
-                raise SandboxExecutionError("sandbox_output_not_json") from exc
-            if (
-                not isinstance(response, dict)
-                or set(response) != {"result", "resource_usage"}
-                or not isinstance(response["resource_usage"], dict)
-            ):
-                raise SandboxExecutionError("sandbox_output_invalid")
-            usage = response["resource_usage"]
-            if set(usage) != {
-                "cpu_seconds",
-                "memory_peak_bytes",
-                "disk_used_bytes",
-            } or any(
-                isinstance(value, bool)
-                or not isinstance(value, (int, float))
-                or not math.isfinite(value)
-                or value < 0
-                for value in usage.values()
-            ):
-                raise SandboxExecutionError("sandbox_resource_usage_invalid")
+            result, usage = parse_sandbox_response(stdout)
             logger.info(
                 "tool_sandbox_terminated",
                 extra={
@@ -182,7 +197,7 @@ class GVisorSandboxExecutor:
                     }
                 },
             )
-            return response["result"]
+            return result
         except asyncio.CancelledError:
             if process is not None and process.returncode is None:
                 self._kill(process)

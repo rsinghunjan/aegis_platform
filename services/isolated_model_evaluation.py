@@ -17,6 +17,7 @@ from typing import Any
 
 from agentic.oci_sandbox import GVisorSandboxExecutor
 from agentic.runtime import ToolSpec
+from services.kubernetes_model_supervisor import KubernetesModelSupervisor
 from services.model_evaluation_evidence import (
     MAX_REPORT_BYTES, EvaluationEvidenceError, EvaluationPolicy, parse_evaluation_json,
 )
@@ -142,7 +143,7 @@ async def evaluate_classifier(
     artifact_sha256: str,
     policy: EvaluationPolicy,
     evaluator_image: str,
-    executor: GVisorSandboxExecutor | None = None,
+    executor: GVisorSandboxExecutor | KubernetesModelSupervisor | None = None,
 ) -> EvaluationResult:
     """Run numeric-feature classifier inference and score accuracy outside it.
 
@@ -174,8 +175,14 @@ async def evaluate_classifier(
         max_output_bytes=1024 * 1024,
     )
     sandbox = executor if executor is not None else GVisorSandboxExecutor(max_output_bytes=1024 * 1024)
-    if not isinstance(sandbox, GVisorSandboxExecutor) or sandbox.runtime != "runsc":
-        raise IsolatedEvaluationError("gVisor sandbox is required")
+    if isinstance(sandbox, GVisorSandboxExecutor):
+        if sandbox.runtime != "runsc":
+            raise IsolatedEvaluationError("gVisor sandbox is required")
+    elif isinstance(sandbox, KubernetesModelSupervisor):
+        if sandbox.policy != policy or sandbox.evaluator_image != evaluator_image:
+            raise IsolatedEvaluationError("Kubernetes supervisor policy mismatch")
+    else:
+        raise IsolatedEvaluationError("gVisor sandbox or Kubernetes supervisor is required")
     try:
         result = await asyncio.wait_for(
             sandbox.execute(spec, {

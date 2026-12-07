@@ -311,6 +311,7 @@ def test_kubernetes_pod_preparation_preserves_inference_boundary(dataset):
         "capabilities": {"drop": ["ALL"]},
     }
     assert container["resources"]["limits"] == {"cpu": "1", "memory": "1Gi", "ephemeral-storage": "64Mi"}
+    assert container["resources"]["requests"] == container["resources"]["limits"]
     assert spec["volumes"] == [{"name": "tmp", "emptyDir": {"medium": "Memory", "sizeLimit": "64Mi"}}]
     assert "env" not in container and "envFrom" not in container
 

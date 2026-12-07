@@ -119,7 +119,7 @@ def _invalid_constant(_value: str) -> None:
     raise EvaluationEvidenceError("non-finite JSON number")
 
 
-def _json(raw: bytes, kind: str) -> Any:
+def parse_evaluation_json(raw: bytes, kind: str) -> Any:
     if not isinstance(raw, bytes) or not 0 < len(raw) <= MAX_REPORT_BYTES:
         raise EvaluationEvidenceError(f"invalid {kind} size")
     try:
@@ -199,7 +199,7 @@ def validate_evaluation_claims(
     if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
         raise EvaluationEvidenceError("a timezone-aware verification time is required")
     payload = verifier.verify(envelope)
-    statement = _json(payload, "statement")
+    statement = parse_evaluation_json(payload, "statement")
     if (
         not _has_keys(statement, {"_type", "subject", "predicateType", "predicate"})
         or statement["_type"] != STATEMENT_TYPE
@@ -238,7 +238,7 @@ def validate_evaluation_claims(
     age = now.astimezone(timezone.utc) - completed_at
     if age < timedelta(0) or age > timedelta(seconds=policy.max_age_seconds):
         raise EvaluationEvidenceError("evaluation is not current")
-    report = _json(report_bytes, "report")
+    report = parse_evaluation_json(report_bytes, "report")
     if hashlib.sha256(report_bytes).hexdigest() != predicate["report_sha256"]:
         raise EvaluationEvidenceError("evaluation report digest mismatch")
     metrics = _metrics(report)

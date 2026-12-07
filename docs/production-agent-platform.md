@@ -176,8 +176,32 @@ digest is the SHA-256 of the signed payload bytes, not of its DSSE envelope.
 This validator only checks the signed claims and report. It does not prove that
 the dataset was privacy-reviewed or representative, that the claimed evaluator
 image actually ran in isolation, or that its results are truthful. A trusted
-signing service and isolated evaluator have not been implemented. The validator
-is not connected to model approval or deployment and does not unblock promotion.
+signing service has not been implemented. The validator is not connected to
+model approval or deployment and does not unblock promotion.
+
+The experimental `services.isolated_model_evaluation` supervisor runs
+numeric-feature joblib classifier inference in the existing gVisor executor,
+then computes per-slice accuracy outside the model process. It passes only model
+bytes and features into the sandbox, not labels, class lists, slice membership,
+signing credentials, or deployment credentials. The dataset is bounded UTF-8
+JSON with `features`, `labels`, `classes`, and `slices`; its exact bytes must
+match the trusted policy's dataset digest. Ensure features cannot themselves
+reveal labels, and protect the dataset and aggregate reports under the approved
+privacy policy. Predictions are validated against the approved class list and
+are not returned by the supervisor. Accuracy is rounded down to 12 decimal
+places to avoid overstating results. Policies requiring other metrics fail
+closed; this evaluator does not yet cover all required use-case metrics.
+
+Build `docker/Dockerfile.model-evaluator` from reviewed dependencies, verify the
+image and its supply chain, and configure its immutable, platform-specific
+digest in the reviewed policy. The executor requires a preloaded image, gVisor
+`runsc`, no network, a read-only root filesystem, a non-root user and resource
+limits. The supervisor must run without signing or deployment credentials, and
+the future signer must independently authenticate the execution and report
+before signing. Docker's default runtime is not a substitute for gVisor. This
+environment has not validated a real gVisor deployment; do not use this
+experimental component on sensitive data or for production release until its
+host, runtime, cleanup, data handling, and trust boundaries have been verified.
 
 ### Planned model release controls
 

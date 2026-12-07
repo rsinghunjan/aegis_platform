@@ -70,7 +70,9 @@ class CeleryExecutionDispatcher:
     """Queue worker execution through an application-configured Celery instance."""
 
     def __init__(
-        self, celery_app: Any, task_name: str = "aegis.execute_agent_run",
+        self,
+        celery_app: Any,
+        task_name: str = "aegis.execute_agent_run",
         queue: str | None = None,
     ):
         self.celery_app = celery_app

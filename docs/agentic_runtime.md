@@ -106,9 +106,9 @@ async handlers are awaited. Both have a configurable timeout.
   successful.
 
 `/agent/runs/{run_id}/approve` records the trusted actor and reason; execution
-must subsequently be queued through the worker boundary. Agent HTTP routes return 503 until `create_app` receives a
-`tenant_authorizer(request, tenant_id, action, actor)` callback; rejected access
-returns 403. The embedding service must derive actor and tenant membership from
+must subsequently be queued through the worker boundary. Agent HTTP routes
+return 503 without a configured OIDC, OPA, or custom authorizer; rejected
+access returns 403. The service must derive actor and tenant membership from
 trusted authentication state. A body tenant or actor ID is not a credential.
 The in-process runtime approval method is intended to be called only after the
 embedding service has authorized the human approver.
@@ -138,12 +138,13 @@ HTTP 503.
 
 ## Configuration reference
 
-The default `production:app` requires no environment variables to boot. It has
-no trusted tenant authorizer or execution dispatcher by default, however, so
-protected AI/agent requests fail closed until an embedding application supplies
-them. A `principal_resolver` should also be supplied when operations require a
-trusted actor identity, including approval decisions. No request-body tenant,
-role, scope, or actor value substitutes for these trusted integrations.
+The default `production:app` has no authorizer by default. Protected AI/agent
+requests fail closed without one, and production startup requires configured
+authorization, a trusted principal resolver and an execution dispatcher.
+No request-body tenant, role,
+scope, or actor value substitutes for these trusted integrations. See the
+[production deployment guide](production-agent-platform.md) for startup checks
+and remaining release gates.
 
 | Setting | Default / requirement | Purpose |
 | --- | --- | --- |

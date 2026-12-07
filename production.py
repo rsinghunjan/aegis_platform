@@ -17,7 +17,12 @@ from pydantic import BaseModel, Field
 from datetime import datetime, timezone
 
 from ai_core import AICore, AIQuotaExceeded, anomaly
-from agentic.deployment import create_configured_agent_runtime
+from agentic.authorization import OpaAuthorizer
+from agentic.deployment import (
+    create_configured_agent_runtime,
+    is_production,
+    require_postgresql,
+)
 from agentic.identity import OIDCTenantIdentity
 from agentic.runtime import AgentRuntime, AgentRuntimeError, AgentStore
 from agentic.worker import (
@@ -29,6 +34,7 @@ from services import feedback_loop, regression_sets
 from services.ai_evaluation import tuning_recommendations
 from services.prompt_eval import build_prompt_evaluator
 from services.ai_workflow import AIWorkflow, AIWorkflowError
+from services.inference.gateway import dev_providers_allowed
 from services.observability.ai_metrics import CONTENT_TYPE_LATEST, render_metrics
 from services.observability.tracing import (
     get_trace_id,
@@ -166,12 +172,27 @@ def create_app(
 ) -> FastAPI:
     selected_runtime = runtime or create_configured_agent_runtime()
     oidc_identity = OIDCTenantIdentity.from_environment()
-    selected_tenant_authorizer = tenant_authorizer or (
-        oidc_identity.authorize_tenant if oidc_identity is not None else None
-    )
+    configured_sources = os.getenv("AEGIS_AUTHORIZATION_SOURCES")
+    if configured_sources is None:
+        sources = (
+            ["custom"] if tenant_authorizer is not None
+            else ["oidc"] if oidc_identity is not None
+            else []
+        )
+    else:
+        sources = [source.strip().lower() for source in configured_sources.split(",")]
+        if (
+            not sources
+            or any(source not in {"oidc", "opa", "custom"} for source in sources)
+            or len(set(sources)) != len(sources)
+        ):
+            raise RuntimeError("AEGIS_AUTHORIZATION_SOURCES contains invalid sources")
+    opa_authorizer = OpaAuthorizer.from_environment() if "opa" in sources else None
     selected_principal_resolver = principal_resolver or (
         oidc_identity.resolve_principal if oidc_identity is not None else None
     )
+    if "oidc" in sources and oidc_identity is not None:
+        selected_principal_resolver = oidc_identity.resolve_principal
     selected_execution_dispatcher = execution_dispatcher
     broker_url = os.getenv("CELERY_BROKER_URL") or os.getenv("AEGIS_BROKER_URL")
     if selected_execution_dispatcher is None and broker_url:
@@ -191,13 +212,50 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        if "oidc" in sources and oidc_identity is None:
+            raise RuntimeError("OIDC authorization requires OIDC identity configuration")
+        if "oidc" in sources and principal_resolver is not None:
+            raise RuntimeError("OIDC authorization requires the OIDC principal resolver")
+        if "custom" in sources and not callable(tenant_authorizer):
+            raise RuntimeError("custom authorization requires a tenant_authorizer")
+        if is_production():
+            if dev_providers_allowed():
+                raise RuntimeError(
+                    "development AI providers are not allowed in production"
+                )
+            if not sources or not callable(selected_principal_resolver):
+                raise RuntimeError(
+                    "production requires an action-aware tenant authorizer "
+                    "and trusted principal resolver"
+                )
+            if not callable(
+                getattr(
+                    selected_execution_dispatcher,
+                    "dispatch",
+                    selected_execution_dispatcher,
+                )
+            ):
+                raise RuntimeError("production requires an agent execution dispatcher")
+            if isinstance(selected_execution_dispatcher, CeleryExecutionDispatcher):
+                if not selected_execution_dispatcher.queue:
+                    raise RuntimeError("production requires AEGIS_AGENT_QUEUE")
+            require_postgresql(selected_runtime.store.database_url, "agent database")
+            ai_store = getattr(selected_ai_workflow, "data_store", None)
+            require_postgresql(getattr(ai_store, "database_url", None), "AI database")
+            core_store = app.state.ai_core.observability.store
+            require_postgresql(
+                getattr(core_store, "database_url", None), "AI core database"
+            )
         try:
             selected_runtime.store.initialize()
+            if is_production():
+                ai_store.initialize()
+                core_store.initialize()
         except Exception as exc:
-            logger.exception("Aegis runtime database initialization failed")
+            logger.exception("Aegis database initialization failed")
             raise RuntimeError(
-                "Aegis database is unavailable; configure AEGIS_AGENT_DATABASE_URL "
-                "or DATABASE_URL and install the matching SQLAlchemy database driver"
+                "Aegis database initialization failed; check the configured databases, "
+                "database drivers, schema permissions and pgvector extension"
             ) from exc
         anchor_task = None
         if selected_runtime.evidence_anchor_backend is not None:
@@ -287,19 +345,37 @@ def create_app(
     async def authorize(
         request: Request, tenant_id: str, action: str, actor: Optional[str] = None
     ) -> None:
-        if selected_tenant_authorizer is None:
+        if not sources:
             raise HTTPException(
                 status_code=503,
                 detail="agent API authorization is not configured",
             )
         principal = await resolve_principal(request)
-        allowed = selected_tenant_authorizer(
-            request, tenant_id, action, actor or principal.principal_id
-        )
-        if inspect.isawaitable(allowed):
-            allowed = await allowed
-        if not allowed:
-            raise HTTPException(status_code=403, detail="tenant access denied")
+        if is_production() and (
+            not principal.principal_id or not principal.principal_id.strip()
+        ):
+            raise HTTPException(status_code=503, detail="trusted principal is unavailable")
+        for source in sources:
+            if source == "opa":
+                if opa_authorizer is None:
+                    raise HTTPException(status_code=503, detail="OPA is not configured")
+                allowed = await opa_authorizer.authorize(tenant_id, action, principal)
+            else:
+                if source == "oidc":
+                    authorizer = (
+                        oidc_identity.authorize_tenant if oidc_identity else None
+                    )
+                else:
+                    authorizer = tenant_authorizer
+                if not callable(authorizer):
+                    raise HTTPException(status_code=503, detail="authorizer unavailable")
+                allowed = authorizer(
+                    request, tenant_id, action, actor or principal.principal_id
+                )
+                if inspect.isawaitable(allowed):
+                    allowed = await allowed
+            if allowed is not True:
+                raise HTTPException(status_code=403, detail="tenant access denied")
 
     async def dispatch_run(
         request: Request, run_id: str, tenant_id: str, *, resume: bool = False
@@ -330,6 +406,12 @@ def create_app(
         )
         return {"status": "QUEUED", "run_id": run_id, "dispatch_id": result}
 
+    def require_isolated_operator_state() -> None:
+        if is_production():
+            raise HTTPException(
+                status_code=503, detail="tenant-isolated operator state is unavailable"
+            )
+
     @app.get("/healthz", tags=["health"])
     def healthz() -> dict[str, str]:
         return {"status": "ok"}
@@ -346,8 +428,17 @@ def create_app(
     @app.get("/readyz", tags=["health"])
     def readyz() -> dict[str, str]:
         try:
-            with app.state.agent_runtime.store.engine.connect() as connection:
-                connection.exec_driver_sql("SELECT 1")
+            stores = [app.state.agent_runtime.store]
+            if is_production():
+                stores.extend(
+                    [
+                        app.state.ai_workflow.data_store,
+                        app.state.ai_core.observability.store,
+                    ]
+                )
+            for store in stores:
+                with store.engine.connect() as connection:
+                    connection.exec_driver_sql("SELECT 1")
         except Exception as exc:
             logger.warning("Aegis readiness check failed: %s", type(exc).__name__)
             raise HTTPException(status_code=503, detail="database unavailable") from exc
@@ -585,6 +676,7 @@ def create_app(
     @app.get("/operator/ai/prompts", tags=["ai-workflows"])
     async def list_prompts(request: Request, tenant_id: str) -> dict[str, Any]:
         await authorize(request, tenant_id, "operator_read")
+        require_isolated_operator_state()
         return {"prompts": app.state.ai_workflow.prompts.list()}
 
     @app.post("/operator/ai/prompts", tags=["ai-workflows"])
@@ -595,6 +687,7 @@ def create_app(
         await authorize(
             request, body.tenant_id, "ai_policy_propose", principal.principal_id
         )
+        require_isolated_operator_state()
         try:
             return app.state.ai_workflow.prompts.propose(body.template, body.reason)
         except ValueError as exc:
@@ -606,6 +699,7 @@ def create_app(
     ) -> dict[str, Any]:
         principal = await resolve_principal(request)
         await authorize(request, body.tenant_id, "approve", principal.principal_id)
+        require_isolated_operator_state()
         workflow = app.state.ai_workflow
         try:
             return await asyncio.to_thread(
@@ -628,6 +722,7 @@ def create_app(
     ) -> dict[str, Any]:
         principal = await resolve_principal(request)
         await authorize(request, body.tenant_id, "approve", principal.principal_id)
+        require_isolated_operator_state()
         router = app.state.ai_workflow.inference_router
         try:
             router.reorder(body.order)
@@ -992,7 +1087,7 @@ def create_app(
         return {
             "tenant_id": tenant_id,
             "identity": {
-                "tenant_authorizer_configured": selected_tenant_authorizer is not None,
+                "tenant_authorizer_configured": bool(sources),
                 "principal_resolver_configured": selected_principal_resolver is not None,
             },
             "execution": {

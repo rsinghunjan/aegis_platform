@@ -107,13 +107,16 @@ class OIDCTenantIdentity:
         self,
         request: Request,
         tenant_id: str,
-        _action: str,
+        action: str,
         _actor: str | None = None,
     ) -> bool:
         claims = await asyncio.to_thread(self._claims, request)
+        principal = await self.resolve_principal(request)
         tenants = claims.get(self.tenant_claim)
         if isinstance(tenants, str):
-            return tenants == tenant_id
-        if isinstance(tenants, list):
-            return tenant_id in tenants
-        return False
+            member = tenants == tenant_id
+        elif isinstance(tenants, list):
+            member = tenant_id in tenants
+        else:
+            member = False
+        return member and f"aegis:{action}" in principal.scopes

@@ -1,4 +1,5 @@
 import json
+import hashlib
 
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -77,6 +78,58 @@ def test_registry_refuses_unsigned_registration(tmp_path, monkeypatch):
         with pytest.raises(SigningError):
             mlflow_registry.promote_run_to_registry("r", "model.bin", "m", "1", sign_key="k")
     assert not (tmp_path / "reg").exists()
+
+
+def test_registry_requires_evaluated_artifact_when_digest_is_supplied(tmp_path, monkeypatch, keys):
+    from unittest import mock
+    from api import mlflow_registry
+
+    monkeypatch.setenv("AEGIS_MODEL_REGISTRY_DIR", str(tmp_path / "reg"))
+    artifact = tmp_path / "model.bin"
+    artifact.write_bytes(b"different model")
+    expected = hashlib.sha256(b"evaluated model").hexdigest()
+    with mock.patch.object(mlflow_registry, "_download_mlflow_artifact", return_value=str(artifact)):
+        with pytest.raises(ValueError, match="does not match"):
+            mlflow_registry.promote_run_to_registry(
+                "r", "model.bin", "m", "1", sign_key="k",
+                expected_artifact_sha256=expected,
+            )
+    assert not (tmp_path / "reg").exists()
+    assert not artifact.with_suffix(".bin.sig").exists()
+    with mock.patch.object(mlflow_registry, "_download_mlflow_artifact", return_value=str(artifact)):
+        result = mlflow_registry.promote_run_to_registry(
+            "r", "model.bin", "m", "1", sign_key="k",
+            expected_artifact_sha256=hashlib.sha256(b"different model").hexdigest(),
+        )
+    assert result["registered"]
+
+
+def test_promotion_cli_requires_passing_digest_and_passes_it_to_registry(tmp_path, monkeypatch, capsys):
+    import sys
+    from api import mlflow_registry
+    from scripts import promote_mlflow_run
+
+    validation_file = tmp_path / "evaluation.json"
+    captured = []
+    monkeypatch.setattr(mlflow_registry, "promote_run_to_registry", lambda **kwargs: captured.append(kwargs) or {})
+    monkeypatch.setattr(
+        sys, "argv",
+        ["promote_mlflow_run.py", "--run-id", "r", "--artifact-path", "model.bin",
+         "--model-name", "m", "--validation-result", str(validation_file)],
+    )
+    validation_file.write_text(json.dumps({"status": "passed", "artifact_sha256": "a" * 64}))
+    promote_mlflow_run.main()
+    assert captured[0]["expected_artifact_sha256"] == "a" * 64
+    capsys.readouterr()
+
+    for validation in (
+        {"status": "failed", "artifact_sha256": "a" * 64},
+        {"status": "passed", "artifact_sha256": "invalid"},
+    ):
+        validation_file.write_text(json.dumps(validation))
+        with pytest.raises(ValueError, match="validation result"):
+            promote_mlflow_run.main()
+    assert len(captured) == 1
 
 
 def test_signed_registration_and_cli_manifest_gate(tmp_path, monkeypatch, keys):

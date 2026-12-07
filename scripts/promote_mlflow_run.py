@@ -15,6 +15,7 @@ import sys
 import argparse
 import json
 import logging
+import re
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 logger = logging.getLogger("aegis.promote_mlflow")
@@ -29,6 +30,7 @@ def parse_args():
     p.add_argument("--sign-key", default=None)
     p.add_argument("--manifest", default=None, help="approved retraining manifest JSON to record as provenance")
     p.add_argument("--approved-manifest-sha256", default=None)
+    p.add_argument("--validation-result", default=None, help="passing evaluation result JSON")
     return p.parse_args()
 
 def main():
@@ -45,12 +47,24 @@ def main():
 
         with open(args.manifest, encoding="utf-8") as handle:
             manifest_sha = verify_retraining_manifest(json.load(handle), args.approved_manifest_sha256 or "")
+    artifact_sha256 = None
+    if args.validation_result:
+        with open(args.validation_result, encoding="utf-8") as handle:
+            validation = json.load(handle)
+        artifact_sha256 = validation.get("artifact_sha256")
+        if (
+            validation.get("status") != "passed"
+            or not isinstance(artifact_sha256, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", artifact_sha256)
+        ):
+            raise ValueError("validation result must pass and identify the evaluated artifact")
     res = promote_run_to_registry(
         run_id=args.run_id,
         artifact_path=args.artifact_path,
         model_name=args.model_name,
         version=args.version,
         sign_key=args.sign_key,
+        expected_artifact_sha256=artifact_sha256,
     )
 
     if manifest_sha:

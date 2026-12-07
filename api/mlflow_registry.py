@@ -74,6 +74,7 @@ def promote_run_to_registry(
     version: Optional[str] = None,
     sign_key: Optional[str] = None,
     registry_module: Any = None,
+    expected_artifact_sha256: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Returns {run_id, artifact_local_path, signed_paths, registered, registry_path, model_name, version}."""
     tmpdir = tempfile.mkdtemp(prefix="aegis_mlflow_promote_")
@@ -82,6 +83,8 @@ def promote_run_to_registry(
     candidate = _find_artifact_file(downloaded, os.path.basename(artifact_path))
     if not candidate:
         raise FileNotFoundError(f"Could not locate artifact file in downloaded path: {downloaded}")
+    if expected_artifact_sha256 is not None and _sha256(candidate) != expected_artifact_sha256:
+        raise ValueError("downloaded artifact does not match the evaluated artifact")
     if sign_key:
         from api.model_signing import sign_model_artifact
 

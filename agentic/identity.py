@@ -4,11 +4,24 @@ from __future__ import annotations
 import asyncio
 import os
 from typing import Any
+from urllib.parse import urlsplit
 
 import jwt
 from fastapi import HTTPException, Request
 
+from agentic.environment import is_production
 from agentic.worker import AgentPrincipal
+
+
+def _scopes(claims: dict[str, Any]) -> list[str]:
+    scopes = claims.get("scopes", claims.get("scope", claims.get("scp", [])))
+    if isinstance(scopes, str):
+        scopes = scopes.split()
+    if not isinstance(scopes, list) or not all(
+        isinstance(scope, str) for scope in scopes
+    ):
+        return []
+    return scopes
 
 
 class OIDCTenantIdentity:
@@ -18,10 +31,12 @@ class OIDCTenantIdentity:
         issuer: str,
         audience: str,
         tenant_claim: str = "tenant_id",
+        require_action_scopes: bool = False,
     ):
         self.issuer = issuer
         self.audience = audience
         self.tenant_claim = tenant_claim
+        self.require_action_scopes = require_action_scopes
         self.jwks = jwt.PyJWKClient(jwks_uri, timeout=5)
 
     @classmethod
@@ -35,11 +50,22 @@ class OIDCTenantIdentity:
             raise RuntimeError(
                 "OIDC_JWKS_URI, OIDC_ISSUER, and OIDC_AUDIENCE must be configured together"
             )
+        production = is_production()
+        if production:
+            for name, value in (("OIDC_JWKS_URI", jwks_uri), ("OIDC_ISSUER", issuer)):
+                try:
+                    parsed = urlsplit(value)
+                    valid = parsed.scheme == "https" and bool(parsed.hostname)
+                except ValueError:
+                    valid = False
+                if not valid:
+                    raise RuntimeError(f"{name} must be an HTTPS URL in production")
         return cls(
             jwks_uri,
             issuer,
             audience,
             tenant_claim=os.getenv("AEGIS_OIDC_TENANT_CLAIM", "tenant_id"),
+            require_action_scopes=production,
         )
 
     def _claims(self, request: Request) -> dict[str, Any]:
@@ -84,14 +110,6 @@ class OIDCTenantIdentity:
         if not isinstance(principal_id, str) or not principal_id.strip():
             raise HTTPException(status_code=401, detail="Invalid token subject")
 
-        scopes = claims.get("scopes", claims.get("scope", claims.get("scp", [])))
-        if isinstance(scopes, str):
-            scopes = scopes.split()
-        if not isinstance(scopes, list) or not all(
-            isinstance(scope, str) for scope in scopes
-        ):
-            scopes = []
-
         role = claims.get("role", "agent")
         environment = claims.get(
             "environment", os.getenv("AEGIS_AGENT_ENVIRONMENT", "production")
@@ -100,20 +118,24 @@ class OIDCTenantIdentity:
             principal_id=principal_id,
             role=role if isinstance(role, str) else "agent",
             environment=environment if isinstance(environment, str) else "production",
-            scopes=scopes,
+            scopes=_scopes(claims),
         )
 
     async def authorize_tenant(
         self,
         request: Request,
         tenant_id: str,
-        _action: str,
+        action: str,
         _actor: str | None = None,
     ) -> bool:
         claims = await asyncio.to_thread(self._claims, request)
         tenants = claims.get(self.tenant_claim)
         if isinstance(tenants, str):
-            return tenants == tenant_id
-        if isinstance(tenants, list):
-            return tenant_id in tenants
-        return False
+            member = tenants == tenant_id
+        elif isinstance(tenants, list):
+            member = tenant_id in tenants
+        else:
+            return False
+        return member and (
+            not self.require_action_scopes or f"aegis:{action}" in _scopes(claims)
+        )

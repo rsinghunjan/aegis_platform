@@ -35,7 +35,8 @@ from agentic.capabilities import CapabilityCatalog
 from agentic.oci_sandbox import GVisorSandboxExecutor
 from agentic.evidence_anchor import EvidenceAnchorBackend, HttpTransparencyLogBackend
 from agentic.sandbox import SandboxBoundary, SandboxProfile
-from aegis_db.migrations import upgrade_database
+from aegis_db.migrations import upgrade_database, verify_database_schema
+from agentic.environment import is_production
 
 
 class RiskLevel(str, Enum):
@@ -371,7 +372,10 @@ class AgentStore:
         return self._sessions
 
     def initialize(self) -> None:
-        upgrade_database(self.database_url)
+        if is_production():
+            verify_database_schema(self.database_url)
+        else:
+            upgrade_database(self.database_url)
         with self.sessions() as session:
             legacy_pending = session.scalars(
                 select(ApprovalRow).where(

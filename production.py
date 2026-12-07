@@ -17,8 +17,12 @@ from pydantic import BaseModel, Field
 from datetime import datetime, timezone
 
 from ai_core import AICore, AIQuotaExceeded, anomaly
-from agentic.deployment import create_configured_agent_runtime
+from agentic.deployment import (
+    create_configured_agent_runtime,
+    validate_production_api_configuration,
+)
 from agentic.identity import OIDCTenantIdentity
+from agentic.environment import is_production
 from agentic.runtime import AgentRuntime, AgentRuntimeError, AgentStore
 from agentic.worker import (
     AgentExecutionMessage,
@@ -165,6 +169,7 @@ def create_app(
     drift_remediation: Any = None,
 ) -> FastAPI:
     selected_runtime = runtime or create_configured_agent_runtime()
+    production_mode = is_production()
     oidc_identity = OIDCTenantIdentity.from_environment()
     selected_tenant_authorizer = tenant_authorizer or (
         oidc_identity.authorize_tenant if oidc_identity is not None else None
@@ -185,6 +190,13 @@ def create_app(
         )
         queue = os.getenv("AEGIS_AGENT_QUEUE", "").strip() or None
         selected_execution_dispatcher = CeleryExecutionDispatcher(celery_app, queue=queue)
+    validate_production_api_configuration(
+        selected_runtime.store.database_url,
+        authorizer=selected_tenant_authorizer,
+        principal_resolver=selected_principal_resolver,
+        dispatcher=selected_execution_dispatcher,
+        auto_dispatcher=execution_dispatcher is None,
+    )
     selected_ai_workflow = ai_workflow or AIWorkflow()
     if approval_notifier is not None:
         selected_runtime.approval_notifier = approval_notifier
@@ -278,11 +290,15 @@ def create_app(
         principal = selected_principal_resolver(request)
         if inspect.isawaitable(principal):
             principal = await principal
-        if isinstance(principal, AgentPrincipal):
-            return principal
         if isinstance(principal, dict):
-            return AgentPrincipal.parse_obj(principal)
-        raise HTTPException(status_code=503, detail="trusted principal is unavailable")
+            principal = AgentPrincipal.parse_obj(principal)
+        if not isinstance(principal, AgentPrincipal):
+            raise HTTPException(status_code=503, detail="trusted principal is unavailable")
+        if production_mode and (
+            not principal.principal_id or not principal.principal_id.strip()
+        ):
+            raise HTTPException(status_code=503, detail="trusted principal is unavailable")
+        return principal
 
     async def authorize(
         request: Request, tenant_id: str, action: str, actor: Optional[str] = None

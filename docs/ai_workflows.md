@@ -220,7 +220,10 @@ Operator endpoints: `GET /operator/ai/improvements`, `GET /operator/ai/improveme
 
 Feedback (`/agent/runs/{id}/feedback`) and verification results feed prompt, planner, routing and
 retraining candidates. Prompt promotion needs a passing evaluation and an approver. The retraining
-manifest is hash-only; model promotion continues through `promote_model_if_valid_signed.yml`.
+manifest is hash-only. `promote_model_if_valid_signed.yml` is intentionally
+blocked: its evaluator loads model code and lacks a reviewed production
+evaluation policy, artifact-specific approval and verified deployment
+attestations. Do not remove the block until those safeguards are implemented.
 That workflow records the evaluated artifact's SHA-256 and checks it against
 the separately downloaded candidate before signing and registration. The result
 file is not independently signed: the workflow's protected execution and audit

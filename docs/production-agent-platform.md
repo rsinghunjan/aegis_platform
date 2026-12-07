@@ -1,9 +1,9 @@
 # Production agent and AI deployment
 
-> **Not production-ready:** The Compose configuration depends on runtime
-> changes that have been reverted. In particular, the API does not enforce the
-> production startup checks described by the original deployment. Restore and
-> validate those capabilities before deploying this configuration.
+> **Not production-ready:** Configuration rendering and isolated image smoke
+> checks do not verify a deployment. External services, trusted evaluation and
+> approval evidence, signed deployment attestations, deployment and rollback
+> integration, recovery, and end-to-end authorization still require validation.
 
 ## Single-server Docker Compose
 
@@ -18,14 +18,33 @@ Do not use the older `docker-compose.platform.yml` for this runtime.
 2. Provision PostgreSQL with the `vector` extension, an authenticated broker
    and result backend, an OIDC issuer, and a model provider. Configure their
    network access, TLS trust, backups, retention, and credentials separately.
+   Apply the agent database migrations as a separate, reviewed deployment step
+   using `DATABASE_URL="$AEGIS_AGENT_DATABASE_URL" python -m scripts.db_migrate`.
+   API and agent-worker startup verify the agent migration revision in
+   production; they do not upgrade it. AI storage currently initializes its
+   own tables, so its DDL permissions and migration process need separate review.
 3. Copy `docker/production.env.example` to `.env.production` at the repository
    root, restrict file permissions (for example `chmod 600 .env.production`),
    and replace every placeholder. Pin `AEGIS_IMAGE` to an immutable digest.
    The environment file is ignored by Git but remains readable to the host and
    Docker administrators; use your host's secret management controls.
    Set database and broker TLS options and CA certificates for your services.
-4. Once the runtime incompatibilities above are resolved, start and inspect the
-   services:
+   Production startup requires PostgreSQL URLs with `sslmode=verify-full`,
+   trusted identity and tenant authorization, an agent dispatcher, and no
+   development AI providers or automatic agent migrations. The default Celery
+   dispatcher also requires a queue, TLS-protected broker and configured result
+   backend; Redis URLs must include `ssl_cert_reqs=required`. Configure and
+   verify transport security for any other result backend separately.
+   Configured AI-core and memory database URLs must also use verified PostgreSQL
+   TLS.
+4. Configure the OIDC issuer to grant tenant membership and the exact
+   `aegis:<action>` scopes needed by each principal, for example `aegis:read`,
+   `aegis:operator_read`, `aegis:execute`, `aegis:approve`, `aegis:ai_generate`
+   and `aegis:ai_knowledge_write`. An actor needs `aegis:approve` to decide
+   approvals; read or execute scopes do not grant it. Custom injected
+   authorizers must enforce action-specific policy themselves. OIDC issuer and
+   JWKS URLs must use HTTPS in production.
+5. After resolving the remaining release gates, start and inspect the services:
 
    ```bash
    docker compose --env-file .env.production -f docker-compose.production.yml up -d
@@ -71,7 +90,10 @@ cloud account as well.
    budget limits. Keep feedback-derived changes human-reviewed: the current
    feedback loop proposes candidates and does not automatically alter prompts
    or models.
-8. Configure the GitHub `model-promotion` environment with required reviewers,
+8. The signed-promotion workflow is intentionally blocked until trusted isolated
+   evaluation, artifact-specific approval and attestation verification exist.
+   Do not enable production promotion before those controls are implemented.
+   Configure the GitHub `model-promotion` environment with required reviewers,
    `MLFLOW_TRACKING_URI` and `AEGIS_BASE_URL` variables, and the required
    operator/signing secrets. Verify a signed promotion and audit artifact before
    enabling production promotion.

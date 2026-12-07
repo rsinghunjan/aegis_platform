@@ -11,10 +11,11 @@ RUN useradd --create-home --uid 10001 aegis \
     && mkdir -p /data \
     && chown aegis:aegis /data
 
-COPY requirements-control-plane.txt requirements-observability.txt /app/
+COPY requirements-control-plane.txt requirements-observability.txt requirements-container.txt /app/
 RUN python -m pip install --upgrade pip \
     && python -m pip install -r /app/requirements-control-plane.txt \
-    && python -m pip install -r /app/requirements-observability.txt
+    && python -m pip install -r /app/requirements-observability.txt \
+    && python -m pip install -r /app/requirements-container.txt
 
 COPY --chown=aegis:aegis . /app
 USER aegis

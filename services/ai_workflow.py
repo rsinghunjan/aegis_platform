@@ -12,6 +12,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field, StrictStr, ValidationError
 
+from agentic.environment import is_production
 from safety_checker import SafetyChecker
 from services.safety_classifier import build_llm_classifier
 from services.ai_storage import AIDataStore
@@ -158,16 +159,7 @@ class AIWorkflow:
 
     @staticmethod
     def _is_production() -> bool:
-        environment = (
-            os.getenv("AEGIS_ENV")
-            or os.getenv("ENVIRONMENT")
-            or os.getenv("ENV")
-            or ""
-        )
-        production_flag = os.getenv("AEGIS_PRODUCTION", "").lower()
-        return environment.strip().lower() in {"prod", "production"} or (
-            production_flag in {"1", "true", "yes"}
-        )
+        return is_production()
 
     @staticmethod
     def _default_embeddings():

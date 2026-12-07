@@ -102,6 +102,14 @@ class InferenceAuditRow(AIStorageBase):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
+class KnowledgeAnswerRow(AIStorageBase):
+    __tablename__ = "ai_knowledge_answers"
+
+    request_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    citations: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False)
+
+
 class AIDataStore:
     """SQL-backed stores; vector queries always constrain by the bound tenant."""
 
@@ -276,6 +284,7 @@ class AIDataStore:
         response_sha256: str | None = None,
         error_type: str | None = None,
         trace_id: str | None = None,
+        citations: list[dict[str, Any]] | None = None,
     ) -> None:
         self.initialize()
         with self._sessions.begin() as session:
@@ -297,6 +306,32 @@ class AIDataStore:
                     created_at=datetime.now(timezone.utc),
                 )
             )
+            if citations is not None:
+                session.add(KnowledgeAnswerRow(
+                    request_id=request_id, tenant_id=tenant_id, citations=citations
+                ))
+
+    def get_knowledge_answer(self, tenant_id: str, request_id: str) -> dict[str, Any] | None:
+        self.initialize()
+        with self._sessions() as session:
+            row = session.execute(
+                select(InferenceAuditRow, KnowledgeAnswerRow)
+                .join(KnowledgeAnswerRow, KnowledgeAnswerRow.request_id == InferenceAuditRow.request_id)
+                .where(
+                    InferenceAuditRow.request_id == request_id,
+                    InferenceAuditRow.tenant_id == tenant_id,
+                    KnowledgeAnswerRow.tenant_id == tenant_id,
+                    InferenceAuditRow.status == "succeeded",
+                )
+            ).one_or_none()
+            if row is None:
+                return None
+            audit, answer = row
+            return {
+                "request_id": audit.request_id,
+                "response_sha256": audit.response_sha256,
+                "citations": answer.citations,
+            }
 
     def usage_since(self, tenant_id: str, since: datetime) -> tuple[int, float]:
         """Return (request count, USD spend) for a tenant since ``since``."""

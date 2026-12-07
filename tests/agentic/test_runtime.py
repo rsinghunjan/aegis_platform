@@ -186,6 +186,94 @@ def test_high_risk_requires_explicit_approval_and_resumes(tmp_path):
     assert decisions == ["review", "allow"]
 
 
+def test_knowledge_action_approval_cannot_override_policy_denial(tmp_path):
+    runtime = make_runtime(tmp_path / "knowledge-policy.db")
+    calls = []
+    runtime.register_tool(
+        ToolSpec(name="restricted", allowed_tenants=["another-tenant"]),
+        lambda payload: calls.append(payload),
+    )
+    run = runtime.create_run(
+        "tenant-a", '{"tool":"restricted","input":{}}',
+        knowledge_context={"request_id": "answer", "citations": [{"document_id": "doc"}]},
+    )
+    result = asyncio.run(runtime.execute(run.run_id, "tenant-a"))
+    assert result["status"] == "BLOCKED"
+    assert calls == []
+    assert runtime.list_approvals("tenant-a") == []
+
+
+def test_knowledge_action_defers_policy_obligations_until_approval(tmp_path):
+    from aegis_policy.contracts import EngineDecisionRecord, Obligation, PolicyDecision
+
+    class ObligationEngine:
+        engine_name = "opa-central-http"
+        bundle_sha256 = "bundle-v1"
+
+        def evaluate(self, _policy_input):
+            return EngineDecisionRecord(
+                engine=self.engine_name,
+                decision=PolicyDecision(
+                    allow=True, obligations=(Obligation(type="record_ticket"),)
+                ),
+                bundle_sha256=self.bundle_sha256,
+            )
+
+    obligations = []
+    policy = AgentPolicyGate(
+        engines=(ObligationEngine(),),
+        obligation_handler=lambda obligation: obligations.append(obligation.type) or True,
+    )
+    runtime = make_runtime(tmp_path / "knowledge-obligation.db", policy=policy)
+    runtime.register_tool(ToolSpec(name="safe"), lambda _payload: {"ok": True})
+    run = runtime.create_run(
+        "tenant-a", '{"tool":"safe","input":{}}',
+        knowledge_context={"request_id": "answer", "citations": [{"document_id": "doc"}]},
+    )
+    assert asyncio.run(runtime.execute(run.run_id, "tenant-a"))["status"] == "WAITING_APPROVAL"
+    assert obligations == []
+    runtime.approve(run.run_id, "tenant-a", "reviewer")
+    assert asyncio.run(runtime.resume(run.run_id, "tenant-a"))["status"] == "SUCCEEDED"
+    assert obligations == ["record_ticket"]
+
+
+def test_knowledge_action_is_not_created_if_provenance_cannot_be_recorded(
+    tmp_path, monkeypatch
+):
+    runtime = make_runtime(tmp_path / "knowledge-atomic.db")
+    add_evidence = runtime._add_evidence
+
+    def fail_provenance(session, run, kind, metadata):
+        if kind == "knowledge_action":
+            raise AgentRuntimeError("provenance unavailable")
+        return add_evidence(session, run, kind, metadata)
+
+    monkeypatch.setattr(runtime, "_add_evidence", fail_provenance)
+    with pytest.raises(AgentRuntimeError, match="provenance unavailable"):
+        runtime.create_run(
+            "tenant-a", "goal",
+            knowledge_context={"request_id": "answer", "citations": [{"document_id": "doc"}]},
+        )
+    assert runtime.list_runs("tenant-a") == []
+
+
+def test_denied_knowledge_action_never_invokes_tool(tmp_path):
+    runtime = make_runtime(tmp_path / "knowledge-deny.db")
+    calls = []
+    runtime.register_tool(ToolSpec(name="safe"), lambda payload: calls.append(payload))
+    run = runtime.create_run(
+        "tenant-a", '{"tool":"safe","input":{}}',
+        knowledge_context={"request_id": "answer", "citations": [{"document_id": "doc"}]},
+    )
+    assert asyncio.run(runtime.execute(run.run_id, "tenant-a"))["status"] == "WAITING_APPROVAL"
+    approval = runtime.list_approvals("tenant-a", "pending")[0]
+    runtime.deny(
+        run.run_id, "tenant-a", "reviewer", "not approved", approval_id=approval.approval_id
+    )
+    assert asyncio.run(runtime.resume(run.run_id, "tenant-a"))["status"] == "BLOCKED"
+    assert calls == []
+
+
 @pytest.mark.parametrize(
     ("risk_level", "sandbox_required"),
     [("high", False), ("medium", True)],

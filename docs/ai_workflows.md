@@ -17,7 +17,8 @@ uvicorn production:app --host 127.0.0.1 --port 8000
 Agent and AI endpoints fail closed without a configured authorizer that validates
 the caller's trusted identity, tenant membership and action. The authorization
 actions for this workflow are
-`ai_knowledge_write` and `ai_generate`. A tenant ID in a request is a resource
+`ai_knowledge_write` and `ai_generate`. Follow-up actions also require `execute`,
+`read` to inspect, and `approve` to decide a pending step. A tenant ID in a request is a resource
 selector, not proof of access.
 The default `production:app` has no authorizer or dispatcher unless configured,
 so its protected AI/agent routes return 503 without those integrations.
@@ -98,6 +99,33 @@ Document deletion requires the `ai_knowledge_write` authorization action and
 removes only the selected tenant's document and chunks.
 
 ## Governed agent operations and feedback
+
+From a cited answer, the workbench can create a user-specified follow-up goal
+using `POST /ai/actions` with `tenant_id`, the answer's `request_id` as
+`answer_request_id`, `goal`, and an optional `budget`. The server retrieves the
+answer's tenant-scoped citation metadata and response hash from its own audit
+store; client-supplied citations are not trusted. Answers with no citations and
+older answers without stored citation metadata cannot create an action.
+Creating the run does not execute it. The goal is persisted in the agent store;
+do not include secrets in it.
+
+Queue planning using `POST /agent/runs/{run_id}/execute`, then inspect
+`GET /ai/actions/{run_id}?tenant_id=...`. It includes the source identifiers,
+answer hash, plan, and pending approvals. Each planned tool step requires an
+authorized human decision through `POST /agent/approvals/{approval_id}/decision`,
+including steps normally considered low risk. After approval, queue
+`POST /agent/runs/{run_id}/resume` and refresh the action; further steps
+require their own approvals. Existing policy denials, sandbox requirements,
+plan/capability binding, and other tool checks still apply. The workbench
+exposes these operations; the API and workers must register the same intended
+tools, and workers must consume the configured queue.
+
+Citation metadata and response hashes are retained without the raw answer.
+They establish linkage, not that an answer is grounded, that its sources are
+correct, or that a proposed action follows from it. Reviewers must independently
+verify the answer and sources. Document deletion removes source text and chunks
+but does not erase existing citation identifiers from audit or run evidence;
+configure retention and deletion procedures accordingly.
 
 For tool execution, create a durable run with `/agent/runs`, queue it with
 `/agent/runs/{run_id}/execute`, then follow it through the operator run,

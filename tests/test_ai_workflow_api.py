@@ -11,6 +11,126 @@ from services.inference import EchoProvider, ModelRouter
 from services.inference.router import NoProviderAvailableError, RouteAttempt
 
 
+def test_knowledge_action_preserves_provenance_and_requires_each_approval(
+    tmp_path, monkeypatch
+):
+    import asyncio
+    import hashlib
+
+    from agentic.runtime import ToolSpec
+    from agentic.worker import AgentPrincipal, AgentWorker
+
+    monkeypatch.setenv("AEGIS_AI_DATABASE_URL", f"sqlite:///{tmp_path / 'core.db'}")
+    database_url = f"sqlite:///{tmp_path / 'agent.db'}"
+    ai_url = f"sqlite:///{tmp_path / 'ai.db'}"
+    workflow = AIWorkflow(
+        inference_router=ModelRouter([EchoProvider()]),
+        embedding_provider=LocalHashEmbeddingProvider(dimensions=64),
+        data_store=AIDataStore(ai_url),
+    )
+    calls = []
+    api_runtime = AgentRuntime(store=AgentStore(database_url))
+    worker_runtime = AgentRuntime(store=AgentStore(database_url))
+    for runtime in (api_runtime, worker_runtime):
+        for name in ("first", "second"):
+            runtime.register_tool(
+                ToolSpec(name=name),
+                lambda payload, name=name: calls.append((name, payload)) or {"ok": True},
+            )
+
+    class Dispatcher:
+        def __init__(self):
+            self.messages = []
+
+        def dispatch(self, message):
+            self.messages.append(message)
+            return "queued"
+
+    dispatcher = Dispatcher()
+    worker = AgentWorker(worker_runtime)
+    app = create_app(
+        api_runtime,
+        tenant_authorizer=lambda request, _tenant, action, _actor: (
+            action != request.headers.get("x-deny-action")
+        ),
+        principal_resolver=lambda _request: AgentPrincipal(principal_id="reviewer"),
+        execution_dispatcher=dispatcher,
+        ai_workflow=workflow,
+    )
+    with TestClient(app) as client:
+        indexed = client.post(
+            "/ai/knowledge",
+            json={"tenant_id": "a", "document": "Aegis supports governed actions."},
+        ).json()
+        answer = client.post(
+            "/ai/answer", json={"tenant_id": "a", "query": "What does Aegis support?"}
+        ).json()
+        goal = '{"steps":[{"tool":"first","input":{"x":1}},{"tool":"second","input":{"x":2}}]}'
+        body = {"tenant_id": "a", "answer_request_id": answer["request_id"], "goal": goal}
+        assert client.post("/ai/actions", json=body, headers={"x-deny-action": "execute"}).status_code == 403
+        assert client.post("/ai/actions", json={**body, "tenant_id": "b"}).status_code == 404
+        created = client.post("/ai/actions", json={**body, "citations": []})
+        assert created.status_code == 200
+        run_id = created.json()["run_id"]
+        assert calls == []
+        assert client.get(f"/ai/actions/{run_id}", params={"tenant_id": "b"}).status_code == 404
+        action = client.get(f"/ai/actions/{run_id}", params={"tenant_id": "a"}).json()
+        assert action["knowledge"]["citations"][0]["document_id"] == indexed["document_id"]
+        assert action["knowledge"]["response_sha256"] == hashlib.sha256(
+            answer["answer"].encode()
+        ).hexdigest()
+        assert AIDataStore(ai_url).get_knowledge_answer("a", answer["request_id"])["citations"] == answer["citations"]
+
+        assert client.post(
+            f"/agent/runs/{run_id}/execute", json={"tenant_id": "a"}
+        ).status_code == 200
+        assert asyncio.run(worker.execute(dispatcher.messages.pop(0)))["status"] == "WAITING_APPROVAL"
+        assert calls == []
+        action = client.get(f"/ai/actions/{run_id}", params={"tenant_id": "a"}).json()
+        assert action["plan"]["steps"][0]["input"] == {"x": 1}
+        first = action["approvals"][0]["approval_id"]
+        decision_url = f"/agent/approvals/{first}/decision"
+        assert client.post(
+            decision_url, json={"tenant_id": "a", "decision": "approve"},
+            headers={"x-deny-action": "approve"},
+        ).status_code == 403
+        assert client.post(decision_url, json={"tenant_id": "b", "decision": "approve"}).status_code == 404
+        assert client.post(decision_url, json={"tenant_id": "a", "decision": "approve"}).status_code == 200
+        assert client.post(f"/agent/runs/{run_id}/resume", json={"tenant_id": "a"}).status_code == 200
+        assert asyncio.run(worker.execute(dispatcher.messages.pop(0)))["status"] == "WAITING_APPROVAL"
+        assert calls == [("first", {"x": 1})]
+        action = client.get(f"/ai/actions/{run_id}", params={"tenant_id": "a"}).json()
+        second = action["approvals"][0]["approval_id"]
+        assert second != first
+        assert client.post(
+            f"/agent/approvals/{second}/decision",
+            json={"tenant_id": "a", "decision": "approve"},
+        ).status_code == 200
+        assert client.post(f"/agent/runs/{run_id}/resume", json={"tenant_id": "a"}).status_code == 200
+        assert asyncio.run(worker.execute(dispatcher.messages.pop(0)))["status"] == "SUCCEEDED"
+        assert calls == [("first", {"x": 1}), ("second", {"x": 2})]
+        assert api_runtime.verify_evidence_chain(run_id, "a")["valid"] is True
+
+
+def test_knowledge_action_rejects_answer_without_citations(tmp_path):
+    workflow = AIWorkflow(
+        inference_router=ModelRouter([EchoProvider()]),
+        embedding_provider=LocalHashEmbeddingProvider(),
+        data_store=AIDataStore(f"sqlite:///{tmp_path / 'ai.db'}"),
+    )
+    runtime = AgentRuntime(store=AgentStore(f"sqlite:///{tmp_path / 'agent.db'}"))
+    with TestClient(create_app(runtime, tenant_authorizer=lambda *_: True, ai_workflow=workflow)) as client:
+        answer = client.post(
+            "/ai/answer", json={"tenant_id": "a", "query": "No sources?"}
+        ).json()
+        response = client.post(
+            "/ai/actions",
+            json={"tenant_id": "a", "answer_request_id": answer["request_id"], "goal": "Review"},
+        )
+        assert response.status_code == 422
+        assert runtime.list_runs("a") == []
+
+
 def test_ai_storage_adds_trace_column_to_existing_audit_table(tmp_path):
     database_url = f"sqlite:///{tmp_path / 'existing-ai.db'}"
     engine = create_engine(database_url)

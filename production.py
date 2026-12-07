@@ -91,6 +91,13 @@ class AskAIRequest(BaseModel):
     max_tokens: int = Field(default=512, ge=1, le=4096)
 
 
+class KnowledgeActionRequest(BaseModel):
+    tenant_id: str = Field(min_length=1, max_length=128)
+    answer_request_id: str = Field(min_length=1, max_length=36)
+    goal: str = Field(min_length=1, max_length=8000)
+    budget: float = Field(default=0, ge=0, le=1_000_000_000)
+
+
 class PolicyProposalRequest(BaseModel):
     tenant_id: str = Field(min_length=1, max_length=128)
     suggestion: dict[str, Any]
@@ -502,6 +509,61 @@ def create_app(
                 type(exc).__name__,
             )
             raise HTTPException(status_code=503, detail="AI workflow is unavailable") from exc
+
+    @app.post("/ai/actions", tags=["ai-workflows"])
+    async def create_knowledge_action(
+        request: Request, body: KnowledgeActionRequest
+    ) -> dict[str, Any]:
+        await authorize(request, body.tenant_id, "ai_generate")
+        await authorize(request, body.tenant_id, "execute")
+        if not body.goal.strip():
+            raise HTTPException(status_code=422, detail="action goal must not be empty")
+        provenance = app.state.ai_workflow.data_store.get_knowledge_answer(
+            body.tenant_id, body.answer_request_id
+        )
+        if provenance is None:
+            raise HTTPException(status_code=404, detail="knowledge answer not found")
+        if not provenance["citations"]:
+            raise HTTPException(status_code=422, detail="knowledge answer has no citations")
+        try:
+            run = app.state.agent_runtime.create_run(
+                tenant_id=body.tenant_id,
+                goal=body.goal,
+                budget=body.budget,
+                knowledge_context=provenance,
+            )
+            app.state.ai_core.record_agent_event(
+                body.tenant_id, run.run_id, "create", "created"
+            )
+            return _run_summary(run)
+        except AgentRuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/ai/actions/{run_id}", tags=["ai-workflows"])
+    async def get_knowledge_action(
+        request: Request, run_id: str, tenant_id: str
+    ) -> dict[str, Any]:
+        await authorize(request, tenant_id, "read")
+        runtime = app.state.agent_runtime
+        try:
+            run = runtime.get_run(run_id, tenant_id)
+            evidence = runtime.list_evidence(run_id, tenant_id)
+        except AgentRuntimeError as exc:
+            raise HTTPException(status_code=404, detail="knowledge action not found") from exc
+        context = next((item.metadata for item in evidence if item.kind == "knowledge_action"), None)
+        if context is None:
+            raise HTTPException(status_code=404, detail="knowledge action not found")
+        return {
+            "run": _run_summary(run),
+            "plan": run.plan.dict() if run.plan else None,
+            "knowledge": context,
+            "approvals": [
+                approval.dict()
+                for approval in runtime.list_approvals(
+                    tenant_id, "pending", limit=100, run_id=run_id
+                )
+            ],
+        }
 
     @app.get("/operator/ai/usage", tags=["ai-workflows"])
     async def list_ai_usage(
@@ -926,14 +988,7 @@ def create_app(
             raise HTTPException(status_code=503, detail="trusted approver identity is unavailable")
         await authorize(request, body.tenant_id, "approve", principal.principal_id)
         runtime = app.state.agent_runtime
-        approval = next(
-            (
-                item
-                for item in runtime.list_approvals(body.tenant_id)
-                if item.approval_id == approval_id
-            ),
-            None,
-        )
+        approval = runtime.get_approval(body.tenant_id, approval_id)
         if approval is None or approval.status != "pending":
             raise HTTPException(status_code=404, detail="pending approval not found")
         try:

@@ -29,6 +29,7 @@ export interface EvidenceEntry {
 }
 
 export interface AIAnswer {
+  request_id: string;
   answer: string;
   model: string;
   provider: string;
@@ -40,6 +41,24 @@ export interface AIAnswer {
     chunk_index: number;
     score: number;
   }>;
+}
+
+export interface KnowledgeAction {
+  run: { run_id: string; status: string };
+  plan: {
+    steps: Array<{
+      step_id: string;
+      tool_name: string;
+      input: Record<string, unknown>;
+      acceptance_criteria: Record<string, unknown>;
+    }>;
+  } | null;
+  knowledge: {
+    request_id: string;
+    response_sha256: string;
+    citations: AIAnswer["citations"];
+  };
+  approvals: Array<{ approval_id: string; step_id: string; tool_name: string }>;
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -65,6 +84,29 @@ export const aegisApi = {
       method: "POST",
       body: JSON.stringify({ tenant_id: tenantId, query }),
     }),
+  createKnowledgeAction: (tenantId: string, requestId: string, goal: string, budget: number) =>
+    request<{ run_id: string; status: string }>("/ai/actions", {
+      method: "POST",
+      body: JSON.stringify({
+        tenant_id: tenantId, answer_request_id: requestId, goal, budget,
+      }),
+    }),
+  getKnowledgeAction: (tenantId: string, runId: string) =>
+    request<KnowledgeAction>(
+      `/ai/actions/${encodeURIComponent(runId)}?tenant_id=${encodeURIComponent(tenantId)}`,
+    ),
+  dispatchKnowledgeAction: (tenantId: string, runId: string, resume: boolean) =>
+    request<{ status: string }>(
+      `/agent/runs/${encodeURIComponent(runId)}/${resume ? "resume" : "execute"}`,
+      { method: "POST", body: JSON.stringify({ tenant_id: tenantId }) },
+    ),
+  decideKnowledgeAction: (
+    tenantId: string, approvalId: string, decision: "approve" | "deny", reason: string,
+  ) =>
+    request<{ status: string }>(
+      `/agent/approvals/${encodeURIComponent(approvalId)}/decision`,
+      { method: "POST", body: JSON.stringify({ tenant_id: tenantId, decision, reason }) },
+    ),
   listRuns: () => request<AgentRunSummary[]>("/operator/agent/runs"),
   getRun: (runId: string) => request<AgentRunSummary>(`/operator/agent/runs/${runId}`),
   listApprovals: () => request<ApprovalSummary[]>("/operator/agent/approvals"),

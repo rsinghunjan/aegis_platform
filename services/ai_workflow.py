@@ -369,6 +369,14 @@ class AIWorkflow:
             self.output_cost_per_1k,
         )
         response_sha256 = hashlib.sha256(answer.encode("utf-8")).hexdigest()
+        citations = [
+            {
+                "document_id": chunk.metadata["document_id"],
+                "chunk_index": chunk.metadata["chunk_index"],
+                "score": chunk.score,
+            }
+            for chunk in retrieved
+        ]
         try:
             with start_span(
                 "ai.audit.persist",
@@ -387,6 +395,7 @@ class AIWorkflow:
                     request_sha256=request_sha256,
                     response_sha256=response_sha256,
                     trace_id=get_trace_id(),
+                    citations=citations,
                 )
         except Exception as exc:
             logger.critical(
@@ -420,14 +429,7 @@ class AIWorkflow:
             "latency_ms": result.latency_ms,
             "cost_usd": cost_usd,
             "grounding": grounding,
-            "citations": [
-                {
-                    "document_id": chunk.metadata["document_id"],
-                    "chunk_index": chunk.metadata["chunk_index"],
-                    "score": chunk.score,
-                }
-                for chunk in retrieved
-            ],
+            "citations": citations,
         }
 
     def generate(

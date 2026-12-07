@@ -11,6 +11,10 @@ Do not use the reference model, dataset, or threshold to approve a production
 model. Production requires reviewed, representative datasets and thresholds
 specific to the model and its use.
 
+The evaluator supports `accuracy` (higher is better) and `rmse` (lower is
+better). Torch evaluation is disabled until a real labeled evaluation is
+implemented. These local results are not trusted production attestations.
+
 From the repository root, with Python and pip:
 
 ```bash

@@ -124,3 +124,73 @@ variable "database_alarm_topic_arn" {
     error_message = "database_alarm_topic_arn must be in the RDS region."
   }
 }
+
+variable "cache_identifier" {
+  description = "Unique lowercase ElastiCache replication group identifier."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9-]{0,20}[a-z0-9]$", var.cache_identifier)) && !strcontains(var.cache_identifier, "--")
+    error_message = "cache_identifier must be a lowercase identifier of at most 22 characters."
+  }
+}
+
+variable "cache_node_type" {
+  description = "ElastiCache node type sized for broker and result workloads."
+  type        = string
+
+  validation {
+    condition     = can(regex("^cache\\.[a-z0-9]+\\.[a-z0-9]+$", var.cache_node_type))
+    error_message = "cache_node_type must be an ElastiCache node type."
+  }
+}
+
+variable "cache_final_snapshot_identifier" {
+  description = "Unused final snapshot identifier for intentional cache deletion."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9-]{0,38}[a-z0-9]$", var.cache_final_snapshot_identifier)) && !strcontains(var.cache_final_snapshot_identifier, "--")
+    error_message = "cache_final_snapshot_identifier must be a lowercase ElastiCache identifier."
+  }
+}
+
+variable "cache_engine_version" {
+  description = "ElastiCache Redis OSS 7.x version, verified in the target region."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[0-9]+\\.[0-9]+(\\.[0-9]+)?$", var.cache_engine_version)) && try(tonumber(split(".", var.cache_engine_version)[0]) == 7, false)
+    error_message = "cache_engine_version must be a supported Redis OSS 7.x version."
+  }
+}
+
+variable "workload_namespace" {
+  description = "Kubernetes namespace containing the API and worker service accounts."
+  type        = string
+
+  validation {
+    condition     = length(var.workload_namespace) <= 63 && can(regex("^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", var.workload_namespace))
+    error_message = "workload_namespace must be a Kubernetes DNS label."
+  }
+}
+
+variable "api_service_account" {
+  description = "Kubernetes service account name for the API."
+  type        = string
+
+  validation {
+    condition     = length(var.api_service_account) <= 63 && can(regex("^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", var.api_service_account))
+    error_message = "api_service_account must be a Kubernetes DNS label."
+  }
+}
+
+variable "worker_service_account" {
+  description = "Kubernetes service account name for the agent worker."
+  type        = string
+
+  validation {
+    condition     = length(var.worker_service_account) <= 63 && can(regex("^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", var.worker_service_account)) && var.worker_service_account != var.api_service_account
+    error_message = "worker_service_account must be a distinct Kubernetes DNS label."
+  }
+}

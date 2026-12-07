@@ -44,6 +44,13 @@ run "private_cluster_foundation" {
     database_instance_class            = "db.m6g.large"
     database_final_snapshot_identifier = "aegis-test-final"
     database_alarm_topic_arn           = "arn:aws:sns:us-east-1:123456789012:database-alarms"
+    cache_identifier                   = "aegis-test-cache"
+    cache_node_type                    = "cache.m6g.large"
+    cache_final_snapshot_identifier    = "aegis-test-cache-final"
+    cache_engine_version               = "7.1"
+    workload_namespace                 = "aegis"
+    api_service_account                = "aegis-api"
+    worker_service_account             = "aegis-worker"
   }
 
   assert {
@@ -80,6 +87,21 @@ run "private_cluster_foundation" {
     condition     = one(aws_db_parameter_group.database.parameter).name == "rds.force_ssl" && one(aws_db_parameter_group.database.parameter).value == "1"
     error_message = "PostgreSQL must require TLS."
   }
+
+  assert {
+    condition     = aws_elasticache_replication_group.broker.at_rest_encryption_enabled && aws_elasticache_replication_group.broker.transit_encryption_enabled && aws_elasticache_replication_group.broker.transit_encryption_mode == "required" && aws_elasticache_replication_group.broker.multi_az_enabled && aws_elasticache_replication_group.broker.automatic_failover_enabled
+    error_message = "Redis must require TLS, encryption at rest and Multi-AZ failover."
+  }
+
+  assert {
+    condition     = aws_elasticache_user.disabled_default.access_string == "off ~* -@all" && one(aws_elasticache_user.broker.authentication_mode).type == "iam"
+    error_message = "The default Redis user must be disabled and the broker must use IAM."
+  }
+
+  assert {
+    condition     = one(aws_elasticache_parameter_group.broker.parameter).name == "maxmemory-policy" && one(aws_elasticache_parameter_group.broker.parameter).value == "noeviction"
+    error_message = "The Redis broker must not evict queued messages under memory pressure."
+  }
 }
 
 run "reject_unrestricted_operator_network" {
@@ -97,6 +119,13 @@ run "reject_unrestricted_operator_network" {
     database_instance_class            = "db.m6g.large"
     database_final_snapshot_identifier = "aegis-test-final"
     database_alarm_topic_arn           = "arn:aws:sns:us-east-1:123456789012:database-alarms"
+    cache_identifier                   = "aegis-test-cache"
+    cache_node_type                    = "cache.m6g.large"
+    cache_final_snapshot_identifier    = "aegis-test-cache-final"
+    cache_engine_version               = "7.1"
+    workload_namespace                 = "aegis"
+    api_service_account                = "aegis-api"
+    worker_service_account             = "aegis-worker"
   }
 
   expect_failures = [var.operator_cidrs]

@@ -207,6 +207,40 @@ environment has not validated a real gVisor deployment; do not use this
 experimental component on sensitive data or for production release until its
 host, runtime, cleanup, data handling, and trust boundaries have been verified.
 
+### Preparing evaluation and signing identities
+
+The [IRSA trust template](../infra/aws/model-release-irsa-trust.example.json)
+and separate [sign](../infra/aws/model-evaluation-sign.example.json) and
+[verify](../infra/aws/model-evaluation-verify.example.json) IAM policy templates
+are examples for review, not deployable configuration. They create nothing.
+Before use, replace every placeholder with the actual partition, account,
+region, EKS OIDC issuer and provider ARN, namespace, service account, and
+explicit KMS key ARN. Create separate roles and separate trust policies for
+the signer and verifier; each trust policy must pin the exact service account
+subject and `sts.amazonaws.com` audience. The policies allow only the indicated
+KMS operation and `RSASSA_PSS_SHA_256` on the specified key. Review the KMS
+key policy, other IAM grants and policies, and organization controls as well:
+an identity policy by itself does not establish exclusive access.
+
+The signer role must not be assigned to the evaluator, its supervisor, or
+untrusted model processes. Configure a separate evaluator identity with no
+signing, deployment, or other unnecessary credentials; prevent access to
+node-instance credentials and other workload identities. Disable automatic
+service-account token mounting where it is not required, and do not annotate
+the evaluator service account with the signer role. Restrict who can create or
+modify pods, service accounts, role bindings, role trust, and key policies:
+anyone able to run a pod as the signer service account may be able to sign.
+Separate tenant identities and data access as required by the reviewed policy.
+
+These templates are not a trusted signing service. Do not attach the signing
+policy until a separately protected signer can independently authenticate the
+isolated execution and report and reject arbitrary signing requests. The current
+experimental supervisor invokes Docker with `runsc`; it is not a Kubernetes Job
+adapter and does not use a Kubernetes `RuntimeClass`. Do not mount a host Docker
+socket into a Kubernetes workload as a shortcut. A Kubernetes execution adapter,
+gVisor runtime configuration, secure report handoff, signing service, workload
+identities, and their live isolation and access tests are all still required.
+
 ### Planned model release controls
 
 The initial production use cases are incident prioritization, knowledge-answer

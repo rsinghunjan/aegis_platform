@@ -1,10 +1,9 @@
 # Production agent and AI deployment
 
 > **Not production-ready:** The Compose configuration depends on runtime
-> changes that have been reverted. In particular, the API no longer routes
-> agent tasks to the worker's `aegis-agent` queue or enforces the production
-> startup checks described by the original deployment. Restore and validate
-> those capabilities before deploying this configuration.
+> changes that have been reverted. In particular, the API does not enforce the
+> production startup checks described by the original deployment. Restore and
+> validate those capabilities before deploying this configuration.
 
 ## Single-server Docker Compose
 
@@ -52,8 +51,9 @@ cloud account as well.
 ## Verifying the deployment
 
 1. Confirm API and worker use the same release image, PostgreSQL URL,
-   broker, and result backend. Verify the API is ready and the worker consumes
-   the configured Celery queue.
+   broker, result backend, and `AEGIS_AGENT_QUEUE`. The API dispatches agent
+   tasks to that queue; the worker's `--queues` option must match it. Verify the
+   API is ready and the worker consumes the configured Celery queue.
 2. With valid and invalid OIDC tokens, verify tenant-scoped API requests are
    authorized or rejected as expected; never use caller-supplied tenant headers
    as identity.

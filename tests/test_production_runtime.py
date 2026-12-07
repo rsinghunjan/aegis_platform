@@ -75,6 +75,57 @@ def test_celery_dispatcher_sends_run_reference():
     assert celery.call[1][0]["run_id"] == "run-1"
 
 
+def test_configured_celery_dispatcher_routes_to_agent_queue(monkeypatch, tmp_path):
+    import celery
+
+    calls = []
+
+    class FakeCelery:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def send_task(self, name, args, **kwargs):
+            calls.append((name, args, kwargs))
+            return type("Result", (), {"id": "queued-1"})()
+
+    monkeypatch.setattr(celery, "Celery", FakeCelery)
+    monkeypatch.setenv("CELERY_BROKER_URL", "redis://example.invalid/0")
+    monkeypatch.setenv("AEGIS_AGENT_QUEUE", "aegis-agent")
+    runtime = AgentRuntime(store=AgentStore(f"sqlite:///{tmp_path / 'queue.db'}"))
+    app = create_app(runtime)
+    message = AgentExecutionMessage(
+        run_id="run-1", tenant_id="tenant-a",
+        principal=AgentPrincipal(principal_id="operator"),
+    )
+    assert app.state.execution_dispatcher.dispatch(message) == "queued-1"
+    assert calls[0][0] == "aegis.execute_agent_run"
+    assert calls[0][1][0]["run_id"] == "run-1"
+    assert calls[0][2] == {"queue": "aegis-agent"}
+
+
+def test_dispatcher_reaches_worker_on_configured_queue():
+    from celery import Celery
+    from celery.contrib.testing.worker import start_worker
+
+    celery_app = Celery("agent-queue-test", broker="memory://", backend="cache+memory://")
+
+    @celery_app.task(name="aegis.execute_agent_run")
+    def execute_agent_run(payload):
+        return payload["run_id"]
+
+    message = AgentExecutionMessage(
+        run_id="run-1", tenant_id="tenant-a",
+        principal=AgentPrincipal(principal_id="operator"),
+    )
+    with start_worker(
+        celery_app, pool="solo", queues=["aegis-agent"], perform_ping_check=False,
+    ):
+        task_id = CeleryExecutionDispatcher(celery_app, queue="aegis-agent").dispatch(message)
+        assert celery_app.AsyncResult(task_id).get(
+            timeout=10, disable_sync_subtasks=False
+        ) == "run-1"
+
+
 def test_canonical_health_and_readiness(tmp_path):
     runtime = AgentRuntime(store=AgentStore(f"sqlite:///{tmp_path / 'health.db'}"))
     with TestClient(

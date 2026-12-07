@@ -111,7 +111,7 @@ def test_dispatcher_reaches_worker_on_configured_queue():
 
     celery_app = Celery("agent-queue-test", broker="memory://", backend="cache+memory://")
 
-    @celery_app.task(name="aegis.execute_agent_run")
+    @celery_app.task(name="test.execute_agent_run", shared=False)
     def execute_agent_run(payload):
         return payload["run_id"]
 
@@ -122,7 +122,9 @@ def test_dispatcher_reaches_worker_on_configured_queue():
     with start_worker(
         celery_app, pool="solo", queues=["aegis-agent"], perform_ping_check=False,
     ):
-        task_id = CeleryExecutionDispatcher(celery_app, queue="aegis-agent").dispatch(message)
+        task_id = CeleryExecutionDispatcher(
+            celery_app, task_name="test.execute_agent_run", queue="aegis-agent"
+        ).dispatch(message)
         assert celery_app.AsyncResult(task_id).get(
             timeout=10, disable_sync_subtasks=False
         ) == "run-1"

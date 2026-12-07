@@ -17,6 +17,7 @@ from sklearn.dummy import DummyClassifier
 from aegis_signing.kms_attestation import KMSAttestation
 from agentic.oci_sandbox import GVisorSandboxExecutor
 from services.isolated_model_evaluation import IsolatedEvaluationError, evaluate_classifier
+from services.kubernetes_model_evaluation import build_inference_pod
 from services.model_evaluation_evidence import (
     PREDICATE_TYPE, STATEMENT_TYPE, EvaluationPolicy, MetricRequirement, validate_evaluation_claims,
 )
@@ -285,3 +286,50 @@ def test_kubernetes_runner_rejects_invalid_frames_before_loading_model(tmp_path,
     )
     assert result.returncode != 0
     assert b"invalid inference request" in result.stderr
+
+
+def test_kubernetes_pod_preparation_preserves_inference_boundary(dataset):
+    pod = build_inference_pod(
+        name="evaluation-run-1", namespace="tenant-a-evaluation",
+        service_account="model-evaluator", runtime_class="gvisor",
+        evaluator_image=IMAGE, policy=policy_for(encode(dataset)),
+    )
+    spec = pod["spec"]
+    container, = spec["containers"]
+    assert pod["metadata"] == {"name": "evaluation-run-1", "namespace": "tenant-a-evaluation"}
+    assert spec["runtimeClassName"] == "gvisor"
+    assert spec["serviceAccountName"] == "model-evaluator"
+    assert spec["automountServiceAccountToken"] is False
+    assert not spec["hostNetwork"] and not spec["hostPID"] and not spec["hostIPC"]
+    assert spec["restartPolicy"] == "Never" and spec["activeDeadlineSeconds"] == 180
+    assert spec["securityContext"]["runAsNonRoot"] is True
+    assert container["image"] == IMAGE
+    assert container["command"] == ["python", "-m", "services.kubernetes_model_sandbox_runner"]
+    assert container["stdin"] and container["stdinOnce"] and not container["tty"]
+    assert container["securityContext"] == {
+        "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
+        "capabilities": {"drop": ["ALL"]},
+    }
+    assert container["resources"]["limits"] == {"cpu": "1", "memory": "1Gi", "ephemeral-storage": "64Mi"}
+    assert spec["volumes"] == [{"name": "tmp", "emptyDir": {"medium": "Memory", "sizeLimit": "64Mi"}}]
+    assert "env" not in container and "envFrom" not in container
+
+
+@pytest.mark.parametrize("overrides", [
+    {"name": "a" * 64},
+    {"namespace": "tenant-a/other"},
+    {"service_account": ""},
+    {"runtime_class": "GVisor"},
+    {"evaluator_image": "registry.example/evaluator:latest"},
+    {"evaluator_image": "registry.example/evaluator@sha256:" + "c" * 64},
+    {"policy": None},
+])
+def test_kubernetes_pod_preparation_rejects_invalid_configuration(dataset, overrides):
+    config = {
+        "name": "evaluation-run-1", "namespace": "tenant-a-evaluation",
+        "service_account": "model-evaluator", "runtime_class": "gvisor",
+        "evaluator_image": IMAGE, "policy": policy_for(encode(dataset)),
+    }
+    config.update(overrides)
+    with pytest.raises(IsolatedEvaluationError):
+        build_inference_pod(**config)

@@ -34,6 +34,14 @@ class IsolatedEvaluationError(ValueError):
     pass
 
 
+def validate_evaluator_image(evaluator_image: str, policy: EvaluationPolicy) -> None:
+    if not isinstance(policy, EvaluationPolicy):
+        raise IsolatedEvaluationError("trusted evaluation policy is required")
+    match = _IMAGE.fullmatch(evaluator_image) if isinstance(evaluator_image, str) else None
+    if not match or match.group(1) != policy.evaluator_image_sha256:
+        raise IsolatedEvaluationError("evaluator image digest mismatch")
+
+
 @dataclass(frozen=True)
 class EvaluationResult:
     artifact_sha256: str
@@ -153,9 +161,7 @@ async def evaluate_classifier(
         raise IsolatedEvaluationError("invalid evaluation dataset size")
     if hashlib.sha256(dataset_bytes).hexdigest() != policy.dataset_sha256:
         raise IsolatedEvaluationError("dataset digest mismatch")
-    match = _IMAGE.fullmatch(evaluator_image) if isinstance(evaluator_image, str) else None
-    if not match or match.group(1) != policy.evaluator_image_sha256:
-        raise IsolatedEvaluationError("evaluator image digest mismatch")
+    validate_evaluator_image(evaluator_image, policy)
     features, labels, slices, allowed = _parse_dataset(dataset_bytes, policy)
     spec = ToolSpec(
         name="model_evaluation_inference",

@@ -257,6 +257,26 @@ abandoned executions; the cluster must enforce the required network isolation.
 The model's output and stderr may contain sensitive feature data;
 protect and limit access to Kubernetes logs and stream captures.
 
+`services.kubernetes_model_evaluation.build_inference_pod` prepares, but does
+not create, a single-use pod specification for that entrypoint. It pins the
+image digest to the trusted evaluation policy and specifies a runtime class,
+non-root identity, read-only root filesystem, dropped capabilities, resource
+limits, and disabled automatic service-account token mounting. It puts no model
+or dataset bytes into the pod specification. Namespace, service account,
+runtime class, and policy must come from trusted server configuration, with
+namespace access restricted per tenant. The function does not implement a
+supervisor or verify the cluster, runtime, admission mutations, node, or image.
+
+The pod specification alone cannot disable networking, prevent node credential
+access, or enforce a process limit. Before any untrusted model is run, enforce
+and test default-deny network policy and metadata access restrictions, a
+per-pod PID limit, admission and namespace controls, and a service account
+without workload-identity annotations or other credentials. Verify the actual
+admitted pod and node runtime independently; do not assume that disabling
+automatic token mounting prevents an identity webhook or other credential
+injection. Kubernetes temporary volumes also do not inherit the Docker runner's
+`noexec` mount option; review and test that difference.
+
 The planned signer may rely on the Kubernetes control plane and independently
 verified worker nodes for run identity and runtime configuration, provided
 their administration and workload access are restricted. It must independently

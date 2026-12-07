@@ -1088,6 +1088,31 @@ class AgentRuntime:
                 return None
             return self._as_approval(row)
 
+    def approval_review(self, tenant_id: str, approval_id: str) -> dict[str, Any]:
+        with self.store.sessions() as session:
+            approval = session.get(ApprovalRow, approval_id)
+            if approval is None or approval.tenant_id != tenant_id or approval.status != "pending":
+                raise AgentRuntimeError("Pending approval not found")
+            run = self._owned_run(session, approval.run_id, tenant_id)
+            if approval.plan_hash != _hash(run.plan_json or {}) or not run.plan_json:
+                raise AgentRuntimeError("Approval plan is no longer active")
+            plan = Plan.parse_obj(run.plan_json)
+            step = next((item for item in plan.steps if item.step_id == approval.step_id), None)
+            if step is None or step.tool_name != approval.tool_name:
+                raise AgentRuntimeError("Approval step is not in the active plan")
+            knowledge = session.scalar(
+                select(EvidenceRow).where(
+                    EvidenceRow.run_id == run.run_id,
+                    EvidenceRow.tenant_id == tenant_id,
+                    EvidenceRow.kind == "knowledge_action",
+                ).limit(1)
+            )
+            return {
+                "approval": self._as_approval(approval).dict(),
+                "step": step.dict(),
+                "knowledge": knowledge.metadata_json if knowledge else None,
+            }
+
     def list_runs(
         self, tenant_id: str, offset: int = 0, limit: int = 50
     ) -> list[AgentRun]:

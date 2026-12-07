@@ -6,9 +6,12 @@ operational status surrounding agent runs.
 
 ## Features
 - **AI Run Monitor** — polls `/operator/agent/runs` and shows run status.
-- **Governance Queue** — lists pending approvals for operator decisions.
-- **AI Evidence Explorer** — renders a run's evidence hash chain and flags breaks.
-- **Run Analytics** — aggregates run counts by status.
+- **Governance Queue** — lists tenant-scoped pending approvals and shows the
+  planned step before an authorized decision.
+- **AI Evidence Explorer** — displays evidence hash links; it does not
+  cryptographically verify them.
+- **AI Insights** — shows tenant-scoped telemetry, recommendations, and
+  advisory policy suggestions.
 
 ## Development
 
@@ -26,6 +29,10 @@ not implement a browser OIDC login or attach bearer tokens. Deploy it with an
 appropriate authenticated integration or identity-aware proxy; entering a
 tenant ID does not authenticate the user. Each caller still needs the
 corresponding tenant-scoped API permissions.
+Operations views use `operator_read` for insights and run monitoring, `read`
+for evidence and approval review, and `approve` for decisions. Approving a
+step does not automatically resume execution. Insight telemetry is bounded and
+may fall back to process-local state if its database is unavailable.
 
 ## Build
 

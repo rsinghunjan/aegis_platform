@@ -2,18 +2,19 @@ import { useEffect, useState } from "react";
 import { aegisApi, AgentRunSummary } from "../api/client";
 
 /** Lists agent runs with their current status, polling for live updates. */
-export function RunMonitor() {
+export function RunMonitor({ tenantId }: { tenantId: string }) {
   const [runs, setRuns] = useState<AgentRunSummary[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [offset, setOffset] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
 
     async function load() {
       try {
-        const data = await aegisApi.listRuns();
+        const data = await aegisApi.listRuns(tenantId, offset);
         if (!cancelled) {
-          setRuns(data);
+          setRuns(data.items);
           setError(null);
         }
       } catch (err) {
@@ -29,7 +30,7 @@ export function RunMonitor() {
       cancelled = true;
       clearInterval(interval);
     };
-  }, []);
+  }, [tenantId, offset]);
 
   if (error) {
     return <div role="alert">Failed to load runs: {error}</div>;
@@ -37,29 +38,31 @@ export function RunMonitor() {
 
   return (
     <section aria-label="agent run monitor">
-      <h2>Agent Runs</h2>
+      <h2>Agent Runs for {tenantId}</h2>
       <table>
         <thead>
           <tr>
             <th>ID</th>
-            <th>Goal</th>
+            <th>Goal hash</th>
             <th>Status</th>
-            <th>Tenant</th>
+            <th>Risk</th>
             <th>Created</th>
           </tr>
         </thead>
         <tbody>
           {runs.map((run) => (
-            <tr key={run.id}>
-              <td>{run.id}</td>
-              <td>{run.goal}</td>
+            <tr key={run.run_id}>
+              <td>{run.run_id}</td>
+              <td>{run.goal_hash}</td>
               <td>{run.status}</td>
-              <td>{run.tenant_id}</td>
+              <td>{run.risk}</td>
               <td>{run.created_at}</td>
             </tr>
           ))}
         </tbody>
       </table>
+      <button disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - 50))}>Previous</button>
+      <button disabled={runs.length < 50} onClick={() => setOffset(offset + 50)}>Next</button>
     </section>
   );
 }

@@ -979,6 +979,20 @@ def create_app(
             )
         ]
 
+    @app.get("/agent/approvals/{approval_id}", tags=["agentic"])
+    async def review_agent_approval(
+        request: Request, approval_id: str, tenant_id: str
+    ) -> dict[str, Any]:
+        await authorize(request, tenant_id, "read")
+        runtime = app.state.agent_runtime
+        approval = runtime.get_approval(tenant_id, approval_id)
+        if approval is None or approval.status != "pending":
+            raise HTTPException(status_code=404, detail="pending approval not found")
+        try:
+            return runtime.approval_review(tenant_id, approval_id)
+        except AgentRuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     @app.post("/agent/approvals/{approval_id}/decision", tags=["agentic"])
     async def decide_agent_approval(
         request: Request, approval_id: str, body: ApprovalDecisionRequest

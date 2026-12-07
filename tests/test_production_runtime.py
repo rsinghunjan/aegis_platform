@@ -560,9 +560,11 @@ def test_agent_approval_requires_authorized_actor(tmp_path):
     authorizations = []
     dispatcher = CollectingDispatcher()
 
-    def authorize(_request, tenant_id, action, actor):
+    def authorize(request, tenant_id, action, actor):
         authorizations.append((tenant_id, action, actor))
-        return actor == "release-manager" or actor is None
+        return (actor == "release-manager" or actor is None) and request.headers.get(
+            "x-deny-action"
+        ) != action
 
     with TestClient(
         create_app(
@@ -593,6 +595,33 @@ def test_agent_approval_requires_authorized_actor(tmp_path):
         approval_id = runtime.list_approvals(
             "tenant-a", status="pending"
         )[0].approval_id
+        review = client.get(
+            f"/agent/approvals/{approval_id}", params={"tenant_id": "tenant-a"}
+        )
+        assert review.status_code == 200
+        assert review.json()["approval"]["approval_id"] == approval_id
+        assert review.json()["step"]["tool_name"] == "release"
+        assert review.json()["step"]["input"] == {}
+        assert client.get(
+            f"/agent/approvals/{approval_id}", params={"tenant_id": "tenant-b"}
+        ).status_code == 404
+        assert client.get(
+            f"/agent/approvals/{approval_id}", params={"tenant_id": "tenant-a"},
+            headers={"x-deny-action": "read"},
+        ).status_code == 403
+        from agentic.runtime import AgentRunRow
+        with runtime.store.sessions() as session:
+            row = session.get(AgentRunRow, run_id)
+            original_plan = row.plan_json
+            row.plan_json = {**original_plan, "plan_id": "changed"}
+            session.commit()
+        assert client.get(
+            f"/agent/approvals/{approval_id}", params={"tenant_id": "tenant-a"}
+        ).status_code == 409
+        with runtime.store.sessions() as session:
+            row = session.get(AgentRunRow, run_id)
+            row.plan_json = original_plan
+            session.commit()
         wrong_approval = client.post(
             f"/agent/runs/{run_id}/approve",
             json={

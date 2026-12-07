@@ -42,3 +42,29 @@ it("surfaces API authorization failures", async () => {
   }));
   await expect(aegisApi.getKnowledgeAction("a", "run")).rejects.toThrow("403");
 });
+
+it("uses the tenant-scoped operations routes", async () => {
+  const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) });
+  vi.stubGlobal("fetch", fetchMock);
+  await aegisApi.getInsights("tenant/a");
+  expect(fetchMock).toHaveBeenLastCalledWith(
+    "/operator/ai/insights?tenant_id=tenant%2Fa", expect.any(Object),
+  );
+  await aegisApi.listApprovals("tenant/a", 25, 25);
+  expect(fetchMock).toHaveBeenLastCalledWith(
+    "/agent/approvals?tenant_id=tenant%2Fa&status=pending&offset=25&limit=25",
+    expect.any(Object),
+  );
+  await aegisApi.getApproval("tenant/a", "approval/1");
+  expect(fetchMock).toHaveBeenLastCalledWith(
+    "/agent/approvals/approval%2F1?tenant_id=tenant%2Fa", expect.any(Object),
+  );
+  await aegisApi.listRuns("tenant/a", 50);
+  expect(fetchMock).toHaveBeenLastCalledWith(
+    "/operator/agent/runs?tenant_id=tenant%2Fa&offset=50&limit=50", expect.any(Object),
+  );
+  await aegisApi.listEvidence("tenant/a", "run/1");
+  expect(fetchMock).toHaveBeenLastCalledWith(
+    "/agent/runs/run%2F1/evidence?tenant_id=tenant%2Fa", expect.any(Object),
+  );
+});

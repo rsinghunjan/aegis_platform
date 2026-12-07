@@ -111,7 +111,7 @@ def test_dispatcher_reaches_worker_on_configured_queue():
 
     celery_app = Celery("agent-queue-test", broker="memory://", backend="cache+memory://")
 
-    @celery_app.task(name="aegis.execute_agent_run")
+    @celery_app.task(name="aegis.execute_agent_run", shared=False)
     def execute_agent_run(payload):
         return payload["run_id"]
 

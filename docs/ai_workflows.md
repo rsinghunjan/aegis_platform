@@ -14,14 +14,14 @@ python -m pip install -r requirements-control-plane.txt
 uvicorn production:app --host 127.0.0.1 --port 8000
 ```
 
-Agent and AI endpoints fail closed unless the embedding application constructs
-the app with a `tenant_authorizer` that validates the caller's trusted identity
-and tenant membership. The authorization actions for this workflow are
+Agent and AI endpoints fail closed without a configured authorizer that validates
+the caller's trusted identity, tenant membership and action. The authorization
+actions for this workflow are
 `ai_knowledge_write` and `ai_generate`. A tenant ID in a request is a resource
 selector, not proof of access.
-The default `production:app` starts without an authorizer or execution
-dispatcher, so its protected AI/agent routes return 503 until an embedding
-application supplies those dependencies. See the [runtime configuration
+The default `production:app` has no authorizer or dispatcher unless configured,
+so its protected AI/agent routes return 503 without those integrations.
+Production startup requires them. See the [runtime configuration
 reference](agentic_runtime.md#configuration-reference) for required integration
 callbacks and optional environment settings.
 

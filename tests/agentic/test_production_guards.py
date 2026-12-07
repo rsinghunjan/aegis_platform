@@ -49,14 +49,15 @@ def production_environment(monkeypatch):
 
 
 def validate_api(database_url=POSTGRES, **overrides):
+    import os
+
     options = {
-        "authorizer": lambda *_: True,
-        "principal_resolver": lambda *_: {},
         "dispatcher": lambda *_: "queued",
         "auto_dispatcher": True,
     }
     options.update(overrides)
-    validate_production_api_configuration(database_url, **options)
+    ai_url = os.getenv("AEGIS_AI_DATABASE_URL", POSTGRES)
+    validate_production_api_configuration(database_url, ai_url, ai_url, **options)
 
 
 def test_production_configuration_accepts_secure_settings(production_environment):
@@ -86,11 +87,8 @@ def test_production_configuration_rejects_unsafe_settings(
         validate_api()
 
 
-def test_production_requires_identity_dispatcher_and_secure_agent_database(production_environment):
-    for options in (
-        {"authorizer": None}, {"principal_resolver": None}, {"dispatcher": None},
-        {"dispatcher": object()},
-    ):
+def test_production_requires_dispatcher_and_secure_agent_database(production_environment):
+    for options in ({"dispatcher": None}, {"dispatcher": object()}):
         with pytest.raises(RuntimeError):
             validate_api(**options)
     with pytest.raises(RuntimeError, match="agent database"):

@@ -31,12 +31,10 @@ class OIDCTenantIdentity:
         issuer: str,
         audience: str,
         tenant_claim: str = "tenant_id",
-        require_action_scopes: bool = False,
     ):
         self.issuer = issuer
         self.audience = audience
         self.tenant_claim = tenant_claim
-        self.require_action_scopes = require_action_scopes
         self.jwks = jwt.PyJWKClient(jwks_uri, timeout=5)
 
     @classmethod
@@ -65,7 +63,6 @@ class OIDCTenantIdentity:
             issuer,
             audience,
             tenant_claim=os.getenv("AEGIS_OIDC_TENANT_CLAIM", "tenant_id"),
-            require_action_scopes=production,
         )
 
     def _claims(self, request: Request) -> dict[str, Any]:
@@ -129,13 +126,12 @@ class OIDCTenantIdentity:
         _actor: str | None = None,
     ) -> bool:
         claims = await asyncio.to_thread(self._claims, request)
+        principal = await self.resolve_principal(request)
         tenants = claims.get(self.tenant_claim)
         if isinstance(tenants, str):
             member = tenants == tenant_id
         elif isinstance(tenants, list):
             member = tenant_id in tenants
         else:
-            return False
-        return member and (
-            not self.require_action_scopes or f"aegis:{action}" in _scopes(claims)
-        )
+            member = False
+        return member and f"aegis:{action}" in principal.scopes

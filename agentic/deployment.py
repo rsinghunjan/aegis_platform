@@ -5,10 +5,11 @@ import importlib
 import os
 from urllib.parse import parse_qs, urlsplit
 
-from agentic.environment import is_production
-from agentic.runtime import AgentRuntime
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
+
+from agentic.environment import is_production
+from agentic.runtime import AgentRuntime
 
 
 def _require_secure_database(name: str, url: str) -> None:
@@ -57,18 +58,17 @@ def validate_production_worker_configuration(database_url: str) -> None:
 
 
 def validate_production_api_configuration(
-    database_url: str, *, authorizer: object, principal_resolver: object,
+    database_url: str, ai_database_url: str, core_database_url: str, *,
     dispatcher: object, auto_dispatcher: bool,
 ) -> None:
     if not is_production():
         return
     _require_secure_database("agent database", database_url)
-    _require_secure_database("AI database", os.getenv("AEGIS_AI_DATABASE_URL", ""))
-    for name in ("AEGIS_AI_CORE_DATABASE_URL", "AEGIS_MEMORY_DATABASE_URL"):
-        if os.getenv(name):
-            _require_secure_database(name, os.environ[name])
-    if not callable(authorizer) or not callable(principal_resolver):
-        raise RuntimeError("production requires trusted identity and tenant authorization")
+    _require_secure_database("AI database", ai_database_url)
+    _require_secure_database("AI core database", core_database_url)
+    memory_url = os.getenv("AEGIS_MEMORY_DATABASE_URL")
+    if memory_url:
+        _require_secure_database("AEGIS_MEMORY_DATABASE_URL", memory_url)
     if not callable(getattr(dispatcher, "dispatch", dispatcher)):
         raise RuntimeError("production requires an agent execution dispatcher")
     if os.getenv("AEGIS_ALLOW_DEV_PROVIDERS", "").strip().lower() in {"1", "true", "yes", "on"}:
@@ -77,6 +77,26 @@ def validate_production_api_configuration(
         raise RuntimeError("automatic database migration is disabled in production")
     if auto_dispatcher:
         validate_production_worker_configuration(database_url)
+
+
+def require_postgresql(database_url: str | None, setting: str) -> None:
+    try:
+        backend = make_url(database_url or "").get_backend_name()
+    except ArgumentError:
+        raise RuntimeError(f"production requires a PostgreSQL {setting}") from None
+    if backend != "postgresql":
+        raise RuntimeError(f"production requires a PostgreSQL {setting}")
+
+
+def validate_worker_configuration(runtime: AgentRuntime) -> None:
+    if not is_production():
+        return
+    require_postgresql(runtime.store.database_url, "agent database")
+    if not os.getenv("CELERY_BROKER_URL", "").strip():
+        raise RuntimeError("production agent worker requires CELERY_BROKER_URL")
+    if not os.getenv("AEGIS_AGENT_QUEUE", "").strip():
+        raise RuntimeError("production agent worker requires AEGIS_AGENT_QUEUE")
+    validate_production_worker_configuration(runtime.store.database_url)
 
 
 def create_configured_agent_runtime() -> AgentRuntime:

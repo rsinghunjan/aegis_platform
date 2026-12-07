@@ -28,16 +28,15 @@ def test_production_authorization_requires_tenant_and_exact_action_scope(
 ):
     identity = OIDCTenantIdentity(
         "https://id.example/jwks", "https://id.example", "aegis",
-        require_action_scopes=True,
     )
-    request = request_with_claims({"tenant_id": "a", "scope": scopes})
+    request = request_with_claims({"sub": "operator", "tenant_id": "a", "scope": scopes})
     assert asyncio.run(identity.authorize_tenant(request, tenant, action)) is allowed
 
 
-def test_development_authorization_retains_tenant_only_behavior():
+def test_development_authorization_also_requires_action_scope():
     identity = OIDCTenantIdentity("https://id.example/jwks", "https://id.example", "aegis")
-    request = request_with_claims({"tenant_id": ["a"]})
-    assert asyncio.run(identity.authorize_tenant(request, "a", "read"))
+    request = request_with_claims({"sub": "operator", "tenant_id": ["a"]})
+    assert not asyncio.run(identity.authorize_tenant(request, "a", "read"))
 
 
 def test_production_environment_enables_action_scope_enforcement(monkeypatch):
@@ -45,7 +44,9 @@ def test_production_environment_enables_action_scope_enforcement(monkeypatch):
     monkeypatch.setenv("OIDC_ISSUER", "https://id.example")
     monkeypatch.setenv("OIDC_AUDIENCE", "aegis")
     monkeypatch.setenv("AEGIS_ENV", "production")
-    assert OIDCTenantIdentity.from_environment().require_action_scopes
+    identity = OIDCTenantIdentity.from_environment()
+    request = request_with_claims({"sub": "operator", "tenant_id": "a"})
+    assert not asyncio.run(identity.authorize_tenant(request, "a", "read"))
 
 
 def test_production_rejects_insecure_oidc_endpoints(monkeypatch):

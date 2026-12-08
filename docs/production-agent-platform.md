@@ -27,6 +27,8 @@ the release gates below.
    network access, TLS trust, backups, retention, and credentials separately.
    Apply the agent database migrations as a separate, reviewed deployment step
    using `DATABASE_URL="$AEGIS_AGENT_DATABASE_URL" python -m scripts.db_migrate`.
+   The reviewed model-approval evidence migrations include revisions `0010`
+   and `0011`; apply them before using verified approval records.
    API and agent-worker startup verify the agent migration revision in
    production; they do not upgrade it. AI storage currently initializes its
    own tables, so its DDL permissions and migration process need separate review.
@@ -43,7 +45,13 @@ the release gates below.
    backend; Redis URLs must include `ssl_cert_reqs=required`. Configure and
    verify transport security for any other result backend separately.
    Configured AI-core and memory database URLs must also use verified PostgreSQL
-   TLS.
+   TLS. Mount a reviewed model release catalog at the host path configured by
+   `AEGIS_MODEL_RELEASE_CATALOG_HOST_PATH`; the Compose configuration requires
+   this mount and an invalid configured catalog fails API startup. Other
+   deployments can omit the resolver, but model approvals then fail closed.
+   The API uses the AWS SDK default credential chain, so
+   provide a workload/instance identity with only required S3 version-read and
+   KMS verification permissions.
 4. Configure the authorization sources described below. A custom authorizer
    requires an application entry point calling `create_app` with a trusted
    `tenant_authorizer`; include it in the image and override the Compose API
@@ -131,11 +139,12 @@ policy; a configured endpoint alone does not establish a safe policy.
    budget limits. Keep feedback-derived changes human-reviewed: the current
    feedback loop proposes candidates and does not automatically alter prompts
    or models.
-8. The signed-promotion workflow is intentionally blocked until trusted isolated
-   evaluation, artifact-specific approval and attestation verification exist.
-   Do not enable production promotion before those controls are implemented.
-   The existing legacy workflow's local signing keys and GitHub environment
-   approval are not a substitute for these controls.
+8. The signed-promotion workflow remains blocked: tenant-scoped approval records
+   now bind verified artifact and evaluation digests, but trusted isolated
+   evaluation and signing are not verified live, and deployment integration is
+   not implemented. Do not enable production promotion until the complete path
+   is independently verified. The existing legacy workflow's local signing keys
+   and GitHub environment approval are not a substitute for these controls.
    The separate legacy governance promotion endpoint is disabled, and legacy
    MLflow registration and serving-reference helpers fail closed in production.
    Do not expose other legacy services or use their registry files as a
@@ -187,7 +196,9 @@ meaningful only if the signing identity and verifier trust the control plane
 and node runtime, restrict pod administration, and prevent unauthorized use
 of the signing identity. It does not prove that the dataset was privacy-reviewed
 or representative, or protect against compromise of that infrastructure.
-Evaluation evidence is not connected to model approval or deployment.
+Evaluation evidence is connected to tenant-scoped model approval, but not to
+deployment. Approval remains non-authorizing until a separate release gate
+revalidates it immediately before deployment.
 
 The experimental `services.isolated_model_evaluation` supervisor runs
 numeric-feature joblib classifier inference through either the Docker gVisor
@@ -351,7 +362,7 @@ an independently verified, approved stable revision already exists. Bootstrap
 of an initial stable revision is not implemented.
 
 Model artifacts are planned to come from versioned Amazon S3 objects. A future
-trusted fetcher must request the exact approved bucket, key, and version ID,
+trusted controller must request the exact approved bucket, key, and version ID,
 verify the downloaded artifact's SHA-256 before serving, and use tenant-scoped
 workload identity and storage permissions. A versioned bucket or a KServe
 `storageUri` alone does not establish that the approved version was fetched or
@@ -361,44 +372,99 @@ exact, non-null S3 version and expected bucket owner, enforces a caller-supplied
 size limit, and verifies the returned version and digest. The caller must take
 the bucket, key, version, owner, digest, and size limit from trusted
 tenant-authorized configuration and grant only the needed `s3:GetObjectVersion`
-permissions. This helper is not wired to KServe; the
-serving fetcher and its isolation from untrusted model code have not been
-implemented.
+permissions.
+
+`python -m services.verified_model_materializer` is a fetch-job entrypoint for
+a separately isolated trusted workload. It downloads and verifies the entire
+exact version before atomically publishing a new read-only file in an existing
+absolute output directory; an existing destination is never replaced. Its
+arguments must be selected by a trusted controller from current approved
+metadata, not from inference requests. The job still needs a tenant-scoped
+identity, a carefully permissioned volume supporting hard links, and a
+dedicated path inaccessible to other writers. The predictor must mount the
+verified volume read-only and must not receive the fetch job's credentials.
+File mode alone does not protect against privileged or volume-level writers.
+The controller, job provisioning, predictor mounting, and independent
+verification of the bytes actually served are not implemented or validated on
+KServe; the entrypoint alone does not authorize or perform deployment.
 
 Define and review monitoring
 thresholds, rollout windows, and rollback criteria for each deployment before
 enabling this workflow. The deployment adapter, trusted evaluation, canary
 approval, monitoring, and rollback are not yet implemented.
 
-The `/models/approvals` API records tenant-scoped human decisions bound to an
-artifact digest and an evaluation digest. The requester supplies both digests;
-the API does **not** retrieve or verify the artifact, evaluation, or signed
-evidence. Reviewers must independently inspect the evidence and use the returned
-`review_sha256` when deciding. Every response reports
-`evaluation_verified: false` and `authorizes_deployment: false`. These records
-are not release authorizations. No endpoint consumes these decisions for
-promotion. Configure identity and
-authorization so only intended human reviewers can exercise
+`services.model_canary_evidence` provides an experimental, point-in-time
+Prometheus canary assessment, not an approval or rollout gate. It requires a
+trusted per-tenant/model policy with an explicit observation duration, minimum
+request count, and metric thresholds; there are no default thresholds. The
+Prometheus queries must retain the exact `namespace` and `revision` labels,
+include both `$NAMESPACE` and `$REVISION` placeholders, and return a single
+instant-vector series. No/multiple series, warnings, insufficient requests,
+invalid values and failed thresholds reject the assessment. Its review hash
+binds the snapshot to the policy and observations, but is not a human decision.
+
+The configured HTTPS endpoint, authentication, TLS trust, PromQL expressions,
+and revision start time must come from trusted server-side configuration and
+the verified deployment controller, not an API caller. A successful instant
+query does not prove scrape freshness or complete coverage: queries must
+explicitly account for scrape age, counter resets, monitoring gaps, the full
+rollout window and the relevant traffic; review and test those queries against
+the deployed metrics. This helper is not connected to the release catalog,
+KServe, or a human-review API. Do not use it to authorize traffic changes.
+
+The `POST /models/approvals` request's artifact and evaluation digests are
+selectors, not trusted claims. The canonical application loads a
+`model_approval_evidence_resolver` from the JSON file configured by
+`AEGIS_MODEL_RELEASE_CATALOG`; an injected resolver remains available to
+custom application entry points. Each release entry maps the authenticated
+tenant/model/digests to the exact S3 bucket, key, non-null version, expected
+owner and size limit, signed evaluation envelope and report, current policy,
+and pinned KMS verifier. The API fetches that exact artifact version, checks
+its digest, verifies signed evaluation claims and thresholds, and creates a
+pending approval only if both requested digests match. Invalid configured
+catalogs fail API startup; absent resolvers, unknown releases and unverifiable
+evidence fail closed at the approval API. Never derive artifact locators,
+policies, or KMS keys from caller input.
+The example catalog is intentionally empty; populate it only with reviewed
+release evidence. Keep the mounted file outside the image and writable only by
+trusted release administrators.
+
+The catalog format is versioned JSON: top-level `schema_version` (currently
+`1`), `aws_region`, and `releases`. Each release has `tenant_id`, `model_name`,
+`artifact_sha256`, `evaluation_sha256`, an `artifact` object containing
+`bucket`, `key`, `version_id`, `expected_bucket_owner`, and `max_bytes`, the
+signed `evaluation_envelope`, base64 `evaluation_report_base64`, and a complete
+`policy`. The policy includes tenant/model identity, dataset and evaluator
+image digests, signing-key ARN, Kubernetes namespace/runtime class, freshness
+limit, and per-slice metric requirements. All entries for the same tenant and
+model must contain the same current policy; conflicting policies are rejected.
+The catalog is loaded at process creation, so a change requires coordinated
+restart of every API replica. Until all replicas are restarted they may enforce
+different snapshots; prevent approval decisions during that transition.
+
+Verified approval details retain the exact S3 version and signed evaluation
+envelope and report for tenant-authorized human review. Protect these records
+with appropriate database access and retention controls; reports may contain
+sensitive aggregate information. `evaluation_verified` records that this
+verification succeeded at creation, not that evidence remains current.
+Approvers must use the review hash; approval decisions are tenant- and
+action-scoped, and an `approve` re-fetches the exact artifact and revalidates
+the current evidence before atomically recording the decision. Legacy or
+unverified approval records cannot be approved. Every response keeps
+`authorizes_deployment: false`: no endpoint consumes decisions for promotion.
+Configure identity and authorization so only intended human reviewers can exercise
 `aegis:model_approval_decide`;
 the API records a trusted principal but cannot prove a person reviewed it.
 
 `services.model_approval_evidence` provides internal, point-in-time checks:
-`request_evidence_bound_approval` creates a pending record from verified signed
-evidence and the actual artifact bytes, and `check_approved_evidence` rechecks
-those bytes, signed report, current trusted policy, review hash, tenant and
-approved decision. The latter rejects approvals at or after 24 hours from the
-decision, and also rejects evidence that has expired under its evaluation
-policy. It accepts only records created after the signed evaluation completed.
-The caller must authenticate and authorize the tenant and actor and obtain the
-policy and KMS verifier from trusted server configuration. Verification assumes
-the signer, infrastructure, and approval database are trustworthy.
-
-These functions are not connected to the existing approval API, dashboard, or
-deployment. The existing API still accepts unverified digests and does not
-enforce approval expiration. A successful check is not a deployment
-authorization or reservation: a future deployment gate must recheck current
-state, defend against concurrent changes and replay, reverify the exact served
-artifact, and enforce canary review and rollback controls.
+`check_s3_approved_evidence` re-fetches the recorded exact S3 version and
+`check_approved_evidence` verifies artifact bytes, the signed report, current
+policy, review hash, tenant, approved decision, and 24-hour expiry. It accepts
+only records created after the signed evaluation completed. No deployment gate
+currently consumes these checks. A future gate must defend against concurrent
+changes and replay, verify the exact artifact that will be served, and enforce
+canary review and rollback controls. These checks are not deployment
+authorization or reservations.
 
 The Compose example uses placeholder identity endpoints and image coordinates;
 replace them for the deployment. CI and local container tests cannot verify

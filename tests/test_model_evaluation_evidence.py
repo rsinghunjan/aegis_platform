@@ -179,13 +179,13 @@ def test_verified_evidence_is_bound_to_approval_and_expires(evidence_approval, m
 def test_evidence_check_rejects_tampering_and_current_policy_changes(evidence_approval):
     store, approval, _claims, args = evidence_approval
     store.decide("tenant-a", approval["approval_id"], approval["review_sha256"], "reviewer", "approve", "")
-    with pytest.raises(EvaluationEvidenceError, match="subject"):
+    with pytest.raises(ModelApprovalEvidenceError, match="signed evaluation evidence is invalid"):
         check_approved_evidence(store, **{**args, "artifact_bytes": b"other"})
-    with pytest.raises(EvaluationEvidenceError, match="digest mismatch"):
+    with pytest.raises(ModelApprovalEvidenceError, match="signed evaluation evidence is invalid"):
         check_approved_evidence(store, **{**args, "report_bytes": args["report_bytes"] + b" "})
     with pytest.raises(ModelApprovalEvidenceError, match="tenant"):
         check_approved_evidence(store, **{**args, "tenant_id": "tenant-b"})
-    with pytest.raises(EvaluationEvidenceError, match="trusted policy"):
+    with pytest.raises(ModelApprovalEvidenceError, match="signed evaluation evidence is invalid"):
         check_approved_evidence(
             store, **{**args, "policy": replace(args["policy"], max_age_seconds=1000)},
         )
@@ -198,7 +198,7 @@ def test_evidence_check_rejects_tampering_and_current_policy_changes(evidence_ap
         check_approved_evidence(store, **{**args, "envelope": other_envelope})
     forged = copy.deepcopy(args["envelope"])
     forged["payload"] = base64.b64encode(b"{}").decode()
-    with pytest.raises(AttestationError, match="invalid"):
+    with pytest.raises(ModelApprovalEvidenceError, match="signed evaluation evidence is invalid"):
         check_approved_evidence(store, **{**args, "envelope": forged})
     with store.store.sessions() as session:
         session.execute(
@@ -215,7 +215,7 @@ def test_unverified_or_denied_approvals_cannot_pass(evidence_approval):
     store.decide("tenant-a", approval["approval_id"], approval["review_sha256"], "reviewer", "deny", "Rejected")
     with pytest.raises(ModelApprovalEvidenceError, match="does not match"):
         check_approved_evidence(store, **args)
-    with pytest.raises(EvaluationEvidenceError, match="subject"):
+    with pytest.raises(ModelApprovalEvidenceError, match="signed evaluation evidence is invalid"):
         request_evidence_bound_approval(
             store, artifact_bytes=b"wrong artifact", envelope=args["envelope"],
             report_bytes=args["report_bytes"], policy=args["policy"], verifier=args["verifier"],
@@ -228,7 +228,7 @@ def test_evaluation_can_expire_before_approval(evidence_approval, monkeypatch):
     store, approval, _claims, args = evidence_approval
     store.decide("tenant-a", approval["approval_id"], approval["review_sha256"], "reviewer", "approve", "")
     monkeypatch.setattr("services.model_approval_evidence._now", lambda: NOW + timedelta(seconds=3601))
-    with pytest.raises(EvaluationEvidenceError, match="not current"):
+    with pytest.raises(ModelApprovalEvidenceError, match="signed evaluation evidence is invalid"):
         check_approved_evidence(store, **args)
 
 

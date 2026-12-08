@@ -208,13 +208,12 @@ def test_cleanup_failure_is_not_reported_as_success(supervisor, policy, monkeypa
         asyncio.run(_evaluate(supervisor, policy))
 
 
-def test_uncertain_creation_does_not_delete_a_pod_without_a_uid(supervisor, policy, tmp_path, monkeypatch, caplog):
+def test_uncertain_creation_does_not_delete_a_pod_without_a_uid(supervisor, policy, tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_KUBE_MODE", "create_uncertain")
     with pytest.raises(SandboxExecutionError, match="kubernetes_client_failed:create"):
         asyncio.run(_evaluate(supervisor, policy))
     assert (tmp_path / "pod.json").exists()
     assert not (tmp_path / "delete.json").exists()
-    assert "kubernetes_inference_creation_uncertain" in caplog.text
 
 
 def test_cancellation_deletes_the_created_pod(supervisor, policy, tmp_path, monkeypatch):

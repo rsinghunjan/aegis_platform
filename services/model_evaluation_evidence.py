@@ -17,8 +17,8 @@ from aegis_signing.kms_attestation import KMSAttestation
 
 
 STATEMENT_TYPE = "https://in-toto.io/Statement/v1"
-PREDICATE_TYPE = "https://github.com/rsinghunjan/aegis_platform/attestations/model-evaluation/v1"
-POLICY_TYPE = "aegis.model-evaluation-policy/v1"
+PREDICATE_TYPE = "https://github.com/rsinghunjan/aegis_platform/attestations/model-evaluation/v2"
+POLICY_TYPE = "aegis.model-evaluation-policy/v2"
 MAX_REPORT_BYTES = 1024 * 1024
 MAX_METRICS = 1024
 _DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -66,6 +66,8 @@ class EvaluationPolicy:
     dataset_sha256: str
     evaluator_image_sha256: str
     signing_key_arn: str
+    kubernetes_namespace: str
+    kubernetes_runtime_class: str
     max_age_seconds: int
     metrics: tuple[MetricRequirement, ...]
 
@@ -74,6 +76,12 @@ class EvaluationPolicy:
             not _identifier(self.tenant_id) or not _identifier(self.model_name)
             or not _digest(self.dataset_sha256) or not _digest(self.evaluator_image_sha256)
             or not isinstance(self.signing_key_arn, str) or not self.signing_key_arn
+            or not isinstance(self.kubernetes_namespace, str)
+            or not re.fullmatch(r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?", self.kubernetes_namespace)
+            or len(self.kubernetes_namespace) > 63
+            or not isinstance(self.kubernetes_runtime_class, str)
+            or not re.fullmatch(r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?", self.kubernetes_runtime_class)
+            or len(self.kubernetes_runtime_class) > 63
             or type(self.max_age_seconds) is not int or not 1 <= self.max_age_seconds <= 2**31 - 1
             or not isinstance(self.metrics, tuple) or not 1 <= len(self.metrics) <= MAX_METRICS
             or any(not isinstance(metric, MetricRequirement) for metric in self.metrics)
@@ -91,6 +99,8 @@ class EvaluationPolicy:
             "dataset_sha256": self.dataset_sha256,
             "evaluator_image_sha256": self.evaluator_image_sha256,
             "signing_key_arn": self.signing_key_arn,
+            "kubernetes_namespace": self.kubernetes_namespace,
+            "kubernetes_runtime_class": self.kubernetes_runtime_class,
             "max_age_seconds": self.max_age_seconds,
             "metrics": [
                 {
@@ -119,7 +129,7 @@ def _invalid_constant(_value: str) -> None:
     raise EvaluationEvidenceError("non-finite JSON number")
 
 
-def _json(raw: bytes, kind: str) -> Any:
+def parse_evaluation_json(raw: bytes, kind: str) -> Any:
     if not isinstance(raw, bytes) or not 0 < len(raw) <= MAX_REPORT_BYTES:
         raise EvaluationEvidenceError(f"invalid {kind} size")
     try:
@@ -161,6 +171,25 @@ def _metrics(report: Any) -> dict[tuple[str, str], tuple[Decimal, int]]:
     return metrics
 
 
+def validate_evaluation_report(report_bytes: bytes, policy: EvaluationPolicy) -> None:
+    """Reject malformed reports, missing slices, low sample counts, or failed thresholds."""
+    if not isinstance(policy, EvaluationPolicy):
+        raise EvaluationEvidenceError("trusted evaluation policy is required")
+    report = parse_evaluation_json(report_bytes, "report")
+    metrics = _metrics(report)
+    for requirement in policy.metrics:
+        result = metrics.get((requirement.name, requirement.slice))
+        if result is None or result[1] < requirement.min_samples:
+            raise EvaluationEvidenceError("required evaluation metric or samples missing")
+        value, _samples = result
+        threshold = Decimal(requirement.threshold)
+        if (
+            (requirement.direction == "minimum" and value < threshold)
+            or (requirement.direction == "maximum" and value > threshold)
+        ):
+            raise EvaluationEvidenceError("evaluation metric failed policy")
+
+
 @dataclass(frozen=True)
 class EvaluationClaims:
     tenant_id: str
@@ -173,6 +202,14 @@ class EvaluationClaims:
     statement_sha256: str
     run_id: str
     completed_at: datetime
+    kubernetes_namespace: str
+    kubernetes_pod_uid: str
+    kubernetes_runtime_class: str
+    kubernetes_node_name: str
+    kubernetes_image_id: str
+    kubernetes_container_id: str
+    execution_started_at: datetime
+    execution_finished_at: datetime
 
 
 def validate_evaluation_claims(
@@ -199,7 +236,7 @@ def validate_evaluation_claims(
     if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
         raise EvaluationEvidenceError("a timezone-aware verification time is required")
     payload = verifier.verify(envelope)
-    statement = _json(payload, "statement")
+    statement = parse_evaluation_json(payload, "statement")
     if (
         not _has_keys(statement, {"_type", "subject", "predicateType", "predicate"})
         or statement["_type"] != STATEMENT_TYPE
@@ -218,7 +255,7 @@ def validate_evaluation_claims(
     if (
         not _has_keys(predicate, {
             "tenant_id", "dataset_sha256", "evaluator_image_sha256", "policy_sha256",
-            "report_sha256", "run_id", "completed_at",
+            "report_sha256", "run_id", "completed_at", "execution",
         })
         or predicate["tenant_id"] != policy.tenant_id
         or predicate["dataset_sha256"] != policy.dataset_sha256
@@ -238,21 +275,46 @@ def validate_evaluation_claims(
     age = now.astimezone(timezone.utc) - completed_at
     if age < timedelta(0) or age > timedelta(seconds=policy.max_age_seconds):
         raise EvaluationEvidenceError("evaluation is not current")
-    report = _json(report_bytes, "report")
     if hashlib.sha256(report_bytes).hexdigest() != predicate["report_sha256"]:
         raise EvaluationEvidenceError("evaluation report digest mismatch")
-    metrics = _metrics(report)
-    for requirement in policy.metrics:
-        result = metrics.get((requirement.name, requirement.slice))
-        if result is None or result[1] < requirement.min_samples:
-            raise EvaluationEvidenceError("required evaluation metric or samples missing")
-        value, _samples = result
-        threshold = Decimal(requirement.threshold)
-        if (
-            (requirement.direction == "minimum" and value < threshold)
-            or (requirement.direction == "maximum" and value > threshold)
-        ):
-            raise EvaluationEvidenceError("evaluation metric failed policy")
+    validate_evaluation_report(report_bytes, policy)
+    execution = predicate["execution"]
+    execution_keys = {
+        "namespace", "pod_uid", "runtime_class", "node_name", "image_id",
+        "container_id", "started_at", "finished_at",
+    }
+    if (
+        not _has_keys(execution, execution_keys)
+        or execution["namespace"] != policy.kubernetes_namespace
+        or execution["runtime_class"] != policy.kubernetes_runtime_class
+        or not _identifier(execution["pod_uid"])
+        or not _identifier(execution["node_name"])
+        or not isinstance(execution["image_id"], str)
+        or not (
+            execution["image_id"] == "sha256:" + policy.evaluator_image_sha256
+            or execution["image_id"].endswith("@sha256:" + policy.evaluator_image_sha256)
+        )
+        or not _identifier(execution["container_id"])
+    ):
+        raise EvaluationEvidenceError("execution evidence does not match trusted policy")
+    execution_times = []
+    for key in ("started_at", "finished_at"):
+        value = execution[key]
+        if not isinstance(value, str) or not value.endswith("Z"):
+            raise EvaluationEvidenceError("invalid execution timestamp")
+        try:
+            parsed = datetime.fromisoformat(value[:-1] + "+00:00")
+        except ValueError as exc:
+            raise EvaluationEvidenceError("invalid execution timestamp") from exc
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise EvaluationEvidenceError("invalid execution timestamp")
+        execution_times.append(parsed.astimezone(timezone.utc))
+    if (
+        execution_times[0] > execution_times[1]
+        or execution_times[1] > completed_at
+        or now.astimezone(timezone.utc) < execution_times[1]
+    ):
+        raise EvaluationEvidenceError("execution timestamps are inconsistent")
     return EvaluationClaims(
         tenant_id=policy.tenant_id, model_name=policy.model_name,
         artifact_sha256=artifact_sha256, dataset_sha256=policy.dataset_sha256,
@@ -260,4 +322,12 @@ def validate_evaluation_claims(
         policy_sha256=policy.sha256(), report_sha256=predicate["report_sha256"],
         statement_sha256=hashlib.sha256(payload).hexdigest(),
         run_id=predicate["run_id"], completed_at=completed_at,
+        kubernetes_namespace=execution["namespace"],
+        kubernetes_pod_uid=execution["pod_uid"],
+        kubernetes_runtime_class=execution["runtime_class"],
+        kubernetes_node_name=execution["node_name"],
+        kubernetes_image_id=execution["image_id"],
+        kubernetes_container_id=execution["container_id"],
+        execution_started_at=execution_times[0],
+        execution_finished_at=execution_times[1],
     )

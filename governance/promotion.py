@@ -10,6 +10,7 @@ from typing import Any
 
 from aegis_db.models import AuditLog, Job, Run, Tenant
 from aegis_db.session import create_sessionmaker
+from agentic.environment import is_production
 
 PROMOTION_KIND = "model_promotion"
 LOCAL_DATABASE_URL = "sqlite:///./governance.db"
@@ -21,6 +22,11 @@ logger = logging.getLogger(__name__)
 
 class PromotionError(ValueError):
     """Raised when an MLflow run cannot be promoted."""
+
+
+def _require_development() -> None:
+    if is_production():
+        raise PromotionError("legacy model promotion and serving references are disabled in production")
 
 
 def initialize_promotion_schema(engine) -> None:
@@ -77,6 +83,7 @@ class PersistedModelRegistry:
             raise PromotionError("Model name, version, and artifact URI are required")
 
     def resolve(self, model_name: str, tenant_id: str | None = None):
+        _require_development()
         with self.session_factory() as session:
             jobs = (
                 session.query(Job)
@@ -128,6 +135,7 @@ def _record_decision(
     finished_at=None,
     governance_evidence: dict[str, Any] | None = None,
 ):
+    _require_development()
     PersistedModelRegistry.validate_handoff(
         model_name, version, artifact_uri or ("unavailable" if not approved else "")
     )
@@ -222,6 +230,7 @@ def promote_run(
     governance_evidence: dict[str, Any] | None = None,
 ):
     """Validate a run, record governance metadata, and persist its registry handoff."""
+    _require_development()
     session_factory = session_factory or get_promotion_sessionmaker()
     registry = PersistedModelRegistry(session_factory)
     model_name = model_name or run_id
@@ -266,5 +275,6 @@ def promote_run(
 def resolve_promoted_model(
     model_name: str, *, tenant_id: str | None = None, session_factory=None
 ):
+    _require_development()
     registry = PersistedModelRegistry(session_factory or get_promotion_sessionmaker())
     return registry.resolve(model_name, tenant_id)

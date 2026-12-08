@@ -8,7 +8,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import DateTime, String, Text, select, update
+from sqlalchemy import Boolean, DateTime, String, Text, select, update
 from sqlalchemy.orm import Mapped, mapped_column
 
 from agentic.runtime import AgentBase, AgentStore
@@ -25,6 +25,12 @@ class ModelApprovalRow(AgentBase):
     requested_by: Mapped[str] = mapped_column(String(255), nullable=False)
     review_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False)
+    evaluation_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    artifact_s3_bucket: Mapped[Optional[str]] = mapped_column(String(255))
+    artifact_s3_key: Mapped[Optional[str]] = mapped_column(Text)
+    artifact_s3_version_id: Mapped[Optional[str]] = mapped_column(String(1024))
+    evaluation_envelope_json: Mapped[Optional[str]] = mapped_column(Text)
+    evaluation_report: Mapped[Optional[str]] = mapped_column(Text)
     decided_by: Mapped[Optional[str]] = mapped_column(String(255))
     reason: Mapped[Optional[str]] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
@@ -57,8 +63,8 @@ def _review_hash(
     ).hexdigest()
 
 
-def _as_dict(row: ModelApprovalRow) -> dict:
-    return {
+def _as_dict(row: ModelApprovalRow, *, include_evidence: bool = False) -> dict:
+    result = {
         "approval_id": row.approval_id,
         "tenant_id": row.tenant_id,
         "model_name": row.model_name,
@@ -71,9 +77,19 @@ def _as_dict(row: ModelApprovalRow) -> dict:
         "reason": row.reason,
         "created_at": row.created_at.isoformat() + "Z",
         "decided_at": row.decided_at.isoformat() + "Z" if row.decided_at else None,
-        "evaluation_verified": False,
+        "evaluation_verified": row.evaluation_verified,
         "authorizes_deployment": False,
     }
+    if include_evidence:
+        result.update({
+            "artifact_s3_bucket": row.artifact_s3_bucket,
+            "artifact_s3_key": row.artifact_s3_key,
+            "artifact_s3_version_id": row.artifact_s3_version_id,
+            "evaluation_envelope": json.loads(row.evaluation_envelope_json)
+            if row.evaluation_envelope_json else None,
+            "evaluation_report": row.evaluation_report,
+        })
+    return result
 
 
 class ModelApprovalStore:
@@ -82,12 +98,25 @@ class ModelApprovalStore:
 
     def create(
         self, tenant_id: str, model_name: str, artifact_sha256: str,
-        evaluation_sha256: str, requested_by: str,
+        evaluation_sha256: str, requested_by: str, *, evaluation_verified: bool = False,
+        artifact_s3_bucket: Optional[str] = None, artifact_s3_key: Optional[str] = None,
+        artifact_s3_version_id: Optional[str] = None,
+        evaluation_envelope_json: Optional[str] = None,
+        evaluation_report: Optional[str] = None,
     ) -> dict:
         if (
             not tenant_id or tenant_id != tenant_id.strip() or len(tenant_id) > 128
             or not model_name or model_name != model_name.strip() or len(model_name) > 128
             or not requested_by.strip() or len(requested_by) > 255
+            or type(evaluation_verified) is not bool
+            or any(value is not None and not isinstance(value, str) for value in (
+                artifact_s3_bucket, artifact_s3_key, artifact_s3_version_id,
+                evaluation_envelope_json, evaluation_report,
+            ))
+            or (evaluation_verified and not all((
+                artifact_s3_bucket, artifact_s3_key, artifact_s3_version_id,
+                evaluation_envelope_json, evaluation_report,
+            )))
             or not re.fullmatch(r"[0-9a-f]{64}", artifact_sha256)
             or not re.fullmatch(r"[0-9a-f]{64}", evaluation_sha256)
         ):
@@ -102,6 +131,12 @@ class ModelApprovalStore:
                 evaluation_sha256, requested_by,
             ),
             status="pending", created_at=_now(),
+            evaluation_verified=evaluation_verified,
+            artifact_s3_bucket=artifact_s3_bucket,
+            artifact_s3_key=artifact_s3_key,
+            artifact_s3_version_id=artifact_s3_version_id,
+            evaluation_envelope_json=evaluation_envelope_json,
+            evaluation_report=evaluation_report,
         )
         with self.store.sessions() as session:
             session.add(row)
@@ -114,7 +149,7 @@ class ModelApprovalStore:
                 ModelApprovalRow.tenant_id == tenant_id,
                 ModelApprovalRow.approval_id == approval_id,
             ))
-            return _as_dict(row) if row is not None else None
+            return _as_dict(row, include_evidence=True) if row is not None else None
 
     def list_pending(self, tenant_id: str, limit: int, offset: int) -> list[dict]:
         with self.store.sessions() as session:

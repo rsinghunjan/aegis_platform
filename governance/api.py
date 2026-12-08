@@ -2,14 +2,12 @@
 """Governance API for inspecting MLflow runs and promoting model versions."""
 
 import os
-import re
-
 from flask import Flask, jsonify, request
 
 if __package__:
-    from .promotion import PromotionError, promote_run, resolve_promoted_model
+    from .promotion import PromotionError, resolve_promoted_model
 else:
-    from promotion import PromotionError, promote_run, resolve_promoted_model
+    from promotion import PromotionError, resolve_promoted_model
 
 app = Flask(__name__)
 MLFLOW_URI = os.environ.get(
@@ -34,25 +32,6 @@ def authorize(action: str, tenant_id: str) -> tuple[dict | None, tuple]:
     if grant.get("action") != action or grant.get("tenant_id") != tenant_id:
         return None, (jsonify({"error": "governance grant scope mismatch"}), 403)
     return grant, ()
-
-
-def _promotion_evidence_is_complete(grant: dict) -> bool:
-    required = (
-        "approval_id",
-        "policy_version",
-        "decision_evidence_sha256",
-        "artifact_sha256",
-    )
-    valid_hashes = all(
-        isinstance(grant.get(key), str)
-        and re.fullmatch(r"[0-9a-fA-F]{64}", grant[key]) is not None
-        for key in ("decision_evidence_sha256", "artifact_sha256")
-    )
-    return (
-        all(isinstance(grant.get(key), str) and grant[key] for key in required)
-        and grant.get("signature_verified") is True
-        and valid_hashes
-    )
 
 
 def get_mlflow_client():
@@ -95,51 +74,10 @@ def promote():
     if not run_id:
         return jsonify({"error": "run_id required"}), 400
     tenant_id = str(payload.get("tenant_id") or "default")
-    grant, error = authorize("model.promote", tenant_id)
+    _grant, error = authorize("model.promote", tenant_id)
     if error:
         return error
-    if not _promotion_evidence_is_complete(grant):
-        return (
-            jsonify(
-                {
-                    "error": "promotion requires verified artifact "
-                    "and approval evidence"
-                }
-            ),
-            403,
-        )
-    governance_evidence = {
-        key: grant[key]
-        for key in (
-            "approval_id",
-            "policy_version",
-            "decision_evidence_sha256",
-            "artifact_sha256",
-            "signature_verified",
-        )
-    }
-    try:
-        result = promote_run(
-            str(run_id),
-            client=get_mlflow_client(),
-            model_name=str(payload.get("model_name") or "") or None,
-            version=str(payload.get("version") or "1"),
-            tenant_id=tenant_id,
-            tenant_name=str(payload.get("tenant_name") or ""),
-            actor=grant["actor_id"],
-            notes=str(payload.get("notes") or ""),
-            governance_evidence=governance_evidence,
-        )
-    except PromotionError as exc:
-        app.logger.info("Promotion request rejected: %s", exc)
-        return (
-            jsonify({"error": "run failed promotion validation", "run_id": run_id}),
-            400,
-        )
-    except Exception:
-        app.logger.exception("Model promotion failed")
-        return jsonify({"error": "promotion could not be persisted"}), 500
-    return jsonify({"ok": True, "run_id": result["run_id"]})
+    return jsonify({"error": "legacy model promotion is disabled"}), 503
 
 
 @app.route("/models/<model_name>/promoted")
@@ -148,9 +86,10 @@ def promoted_model(model_name):
     _grant, error = authorize("model.read", tenant_id)
     if error:
         return error
-    model = resolve_promoted_model(
-        model_name, tenant_id=tenant_id
-    )
+    try:
+        model = resolve_promoted_model(model_name, tenant_id=tenant_id)
+    except PromotionError:
+        return jsonify({"error": "legacy model serving references are disabled"}), 503
     if model is None:
         return jsonify({"error": "promoted model not found"}), 404
     return jsonify(model)

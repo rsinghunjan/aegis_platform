@@ -14,7 +14,7 @@ def test_migration_history_is_a_single_chain():
     script = ScriptDirectory.from_config(Config("alembic.ini"))
 
     assert script.get_bases() == ["0001_initial"]
-    assert script.get_heads() == ["0008_agent_memory_schema"]
+    assert script.get_heads() == ["0011_model_approval_details"]
 
 
 def test_sqlite_agent_and_memory_migrations_upgrade_and_downgrade(tmp_path):

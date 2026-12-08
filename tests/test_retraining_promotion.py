@@ -80,6 +80,26 @@ def test_registry_refuses_unsigned_registration(tmp_path, monkeypatch):
     assert not (tmp_path / "reg").exists()
 
 
+@pytest.mark.parametrize(("name", "value"), [
+    ("AEGIS_ENV", "production"), ("ENVIRONMENT", "prod"),
+    ("ENV", "production"), ("AEGIS_PRODUCTION", "true"),
+])
+def test_legacy_mlflow_registration_is_blocked_in_production(tmp_path, monkeypatch, name, value):
+    from api import mlflow_registry
+
+    monkeypatch.setenv(name, value)
+    monkeypatch.setenv("AEGIS_MODEL_REGISTRY_DIR", str(tmp_path / "registry"))
+    monkeypatch.setattr(
+        mlflow_registry, "_download_mlflow_artifact",
+        lambda *_args: pytest.fail("production must not download the model"),
+    )
+    with pytest.raises(RuntimeError, match="disabled in production"):
+        mlflow_registry.promote_run_to_registry("r", "model.bin", "m")
+    with pytest.raises(RuntimeError, match="disabled in production"):
+        mlflow_registry._register("m", "1", "model.bin", [], {})
+    assert not (tmp_path / "registry").exists()
+
+
 def test_registry_requires_evaluated_artifact_when_digest_is_supplied(tmp_path, monkeypatch, keys):
     from unittest import mock
     from api import mlflow_registry

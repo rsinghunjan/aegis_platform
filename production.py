@@ -37,6 +37,15 @@ from services.prompt_eval import build_prompt_evaluator
 from services.ai_workflow import AIWorkflow, AIWorkflowError
 from services.inference.gateway import dev_providers_allowed
 from services.model_approvals import ModelApprovalConflict, ModelApprovalStore
+from services.model_approval_evidence import (
+    ModelApprovalEvidenceError,
+    request_s3_evidence_bound_approval,
+    verify_pending_s3_approval,
+)
+from services.model_release_catalog import (
+    ModelReleaseCatalogError,
+    model_release_catalog_from_environment,
+)
 from services.observability.ai_metrics import CONTENT_TYPE_LATEST, render_metrics
 from services.observability.tracing import (
     get_trace_id,
@@ -198,7 +207,13 @@ def create_app(
     policy_replay_evaluator: Callable[..., Any] | None = None,
     policy_opa_client: Any = None,
     drift_remediation: Any = None,
+    model_approval_evidence_resolver: Callable[..., Any] | None = None,
 ) -> FastAPI:
+    if model_approval_evidence_resolver is None:
+        try:
+            model_approval_evidence_resolver = model_release_catalog_from_environment()
+        except ModelReleaseCatalogError as exc:
+            raise RuntimeError("trusted model release catalog configuration is invalid") from exc
     selected_runtime = runtime or create_configured_agent_runtime()
     oidc_identity = OIDCTenantIdentity.from_environment()
     configured_sources = os.getenv("AEGIS_AUTHORIZATION_SOURCES")
@@ -347,6 +362,7 @@ def create_app(
         app.state.ai_core.policy.opa_client = policy_opa_client
     app.state.execution_dispatcher = selected_execution_dispatcher
     app.state.model_approvals = ModelApprovalStore(selected_runtime.store)
+    app.state.model_approval_evidence_resolver = model_approval_evidence_resolver
 
     @app.middleware("http")
     async def trace_request(request: Request, call_next):
@@ -1010,10 +1026,42 @@ def create_app(
         if not actor or not actor.strip() or len(actor) > 255:
             raise HTTPException(status_code=503, detail="trusted requester identity is unavailable")
         await authorize(request, body.tenant_id, "model_approval_create", actor)
-        return app.state.model_approvals.create(
-            body.tenant_id, body.model_name, body.artifact_sha256,
-            body.evaluation_sha256, actor,
-        )
+        resolver = app.state.model_approval_evidence_resolver
+        if not callable(resolver):
+            raise HTTPException(
+                status_code=503,
+                detail="trusted model artifact and evaluation resolver is not configured",
+            )
+        try:
+            source = await resolve_model_approval_source(
+                resolver, body.tenant_id, body.model_name,
+                body.artifact_sha256, body.evaluation_sha256,
+            )
+            approval, _claims = await asyncio.to_thread(
+                request_s3_evidence_bound_approval,
+                app.state.model_approvals,
+                source=source,
+                tenant_id=body.tenant_id,
+                model_name=body.model_name,
+                artifact_sha256=body.artifact_sha256,
+                evaluation_sha256=body.evaluation_sha256,
+                requested_by=actor,
+            )
+            return approval
+        except ModelApprovalEvidenceError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    async def resolve_model_approval_source(
+        resolver: Callable[..., Any], tenant_id: str, model_name: str,
+        artifact_sha256: str, evaluation_sha256: str,
+    ) -> Any:
+        args = (tenant_id, model_name, artifact_sha256, evaluation_sha256)
+        if inspect.iscoroutinefunction(resolver):
+            return await resolver(*args)
+        result = await asyncio.to_thread(resolver, *args)
+        if inspect.isawaitable(result):
+            return await result
+        return result
 
     @app.get("/models/approvals", tags=["models"])
     async def list_model_approvals(
@@ -1046,6 +1094,34 @@ def create_app(
         if body.decision == "deny" and not body.reason:
             raise HTTPException(status_code=422, detail="denial reason is required")
         try:
+            if body.decision == "approve":
+                approval = app.state.model_approvals.get(body.tenant_id, approval_id)
+                if approval is None:
+                    raise HTTPException(status_code=404, detail="model approval not found")
+                if approval["review_sha256"] != body.review_sha256:
+                    raise HTTPException(status_code=409, detail="approval review has changed")
+                if approval["evaluation_verified"] is not True:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="unverified model evidence cannot be approved",
+                    )
+                resolver = app.state.model_approval_evidence_resolver
+                if not callable(resolver):
+                    raise HTTPException(
+                        status_code=503,
+                        detail="trusted model artifact and evaluation resolver is not configured",
+                    )
+                source = await resolve_model_approval_source(
+                    resolver, body.tenant_id, approval["model_name"],
+                    approval["artifact_sha256"], approval["evaluation_sha256"],
+                )
+                await asyncio.to_thread(
+                    verify_pending_s3_approval,
+                    app.state.model_approvals,
+                    source=source,
+                    tenant_id=body.tenant_id,
+                    approval_id=approval_id,
+                )
             return app.state.model_approvals.decide(
                 body.tenant_id, approval_id, body.review_sha256,
                 actor, body.decision, body.reason,
@@ -1053,6 +1129,8 @@ def create_app(
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ModelApprovalConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ModelApprovalEvidenceError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.get("/agent/approvals/{approval_id}", tags=["agentic"])

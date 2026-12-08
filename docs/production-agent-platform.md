@@ -376,14 +376,29 @@ the API does **not** retrieve or verify the artifact, evaluation, or signed
 evidence. Reviewers must independently inspect the evidence and use the returned
 `review_sha256` when deciding. Every response reports
 `evaluation_verified: false` and `authorizes_deployment: false`. These records
-are not release authorizations: a future release gate must verify trusted
-evaluation, enforce current policy, establish approval validity and expiration,
-and compare the artifact and evaluation with the validated statement's subject
-and signed-payload SHA-256 before deployment. No
-endpoint consumes these decisions for promotion. Configure identity and
+are not release authorizations. No endpoint consumes these decisions for
+promotion. Configure identity and
 authorization so only intended human reviewers can exercise
 `aegis:model_approval_decide`;
 the API records a trusted principal but cannot prove a person reviewed it.
+
+`services.model_approval_evidence` provides internal, point-in-time checks:
+`request_evidence_bound_approval` creates a pending record from verified signed
+evidence and the actual artifact bytes, and `check_approved_evidence` rechecks
+those bytes, signed report, current trusted policy, review hash, tenant and
+approved decision. The latter rejects approvals at or after 24 hours from the
+decision, and also rejects evidence that has expired under its evaluation
+policy. It accepts only records created after the signed evaluation completed.
+The caller must authenticate and authorize the tenant and actor and obtain the
+policy and KMS verifier from trusted server configuration. Verification assumes
+the signer, infrastructure, and approval database are trustworthy.
+
+These functions are not connected to the existing approval API, dashboard, or
+deployment. The existing API still accepts unverified digests and does not
+enforce approval expiration. A successful check is not a deployment
+authorization or reservation: a future deployment gate must recheck current
+state, defend against concurrent changes and replay, reverify the exact served
+artifact, and enforce canary review and rollback controls.
 
 The Compose example uses placeholder identity endpoints and image coordinates;
 replace them for the deployment. CI and local container tests cannot verify

@@ -257,4 +257,16 @@ the separately downloaded candidate before signing and registration. The result
 file is not independently signed: the workflow's protected execution and audit
 artifacts remain part of the trust boundary. This check is not a deployment
 authorization or a substitute for artifact signature verification.
-`ai-evaluation.yml` blocks merges via the "AI evaluation gate" check.
+Configure the "AI evaluation gate" as a required branch-protection check;
+the workflow runs on every pull request. It fails if provider credentials are
+missing, either evaluation fails, or the model evaluation is skipped (including
+fork pull requests, which cannot access repository secrets). Review and move a
+fork contribution to a trusted in-repository branch before running it with
+credentials. Only trusted contributors should be able to run code with those
+credentials; use a restricted evaluation key and budget.
+
+The bundled golden datasets are examples, not representative customer data.
+Their lexical grounding and citation-presence scores do not establish factual
+grounding or citation accuracy. Passing this check does not authorize a
+production release: privacy-reviewed, representative end-to-end evaluation and
+the independent deployment gates in the production guide are still required.

@@ -12,6 +12,9 @@ operational status surrounding agent runs.
   cryptographically verify them.
 - **AI Insights** — shows tenant-scoped telemetry, recommendations, and
   advisory policy suggestions.
+- **Incident Assistant** — submits an incident report for tenant-scoped,
+  advisory investigation and displays retrieved source references and checks.
+  It does not inspect live telemetry, validate recommendations, or execute fixes.
 
 ## Development
 
@@ -33,6 +36,8 @@ Operations views use `operator_read` for insights and run monitoring, `read`
 for evidence and approval review, and `approve` for decisions. Approving a
 step does not automatically resume execution. Insight telemetry is bounded and
 may fall back to process-local state if its database is unavailable.
+The incident assistant requires both `operator_read` and `ai_generate`; its
+reports and retrieved knowledge are sent to the configured model provider.
 
 ## Build
 

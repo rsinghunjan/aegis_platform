@@ -79,6 +79,24 @@ export interface AIAnswer {
   }>;
 }
 
+export interface IncidentInvestigation {
+  request_id: string;
+  status: "review_required" | "insufficient_evidence";
+  investigation: string | null;
+  citations: AIAnswer["citations"];
+  evaluation: {
+    sources_retrieved: number;
+    cited_source_numbers: string[];
+    invalid_source_numbers: string[];
+    lexical_grounding: {
+      score: number;
+      grounded: boolean;
+      abstained: boolean;
+      unsupported: string[];
+    } | null;
+  };
+}
+
 export interface KnowledgeAction {
   run: { run_id: string; status: string };
   plan: {
@@ -119,6 +137,11 @@ export const aegisApi = {
     request<AIAnswer>("/ai/answer", {
       method: "POST",
       body: JSON.stringify({ tenant_id: tenantId, query }),
+    }),
+  investigateIncident: (tenantId: string, incident: string) =>
+    request<IncidentInvestigation>("/operator/ai/incidents/investigate", {
+      method: "POST",
+      body: JSON.stringify({ tenant_id: tenantId, incident }),
     }),
   createKnowledgeAction: (tenantId: string, requestId: string, goal: string, budget: number) =>
     request<{ run_id: string; status: string }>("/ai/actions", {

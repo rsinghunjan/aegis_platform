@@ -58,7 +58,10 @@ class AICore:
         self.memory.remember(tenant_id, "ingest", {})
         return result
 
-    def answer(self, tenant_id: str, query: str, max_tokens: int = 512) -> dict[str, Any]:
+    def answer(
+        self, tenant_id: str, query: str, max_tokens: int = 512,
+        *, prompt_template: str | None = None,
+    ) -> dict[str, Any]:
         if self.quota is not None and self.quota.enabled:
             try:
                 self.quota.check(tenant_id, max_tokens)
@@ -69,7 +72,12 @@ class AICore:
                 raise
         repeated = self.memory.seen_query(tenant_id, query)
         try:
-            result = self.workflow.answer(tenant_id, query, max_tokens)
+            if prompt_template is None:
+                result = self.workflow.answer(tenant_id, query, max_tokens)
+            else:
+                result = self.workflow.answer(
+                    tenant_id, query, max_tokens, prompt_template=prompt_template
+                )
         except AIWorkflowError:
             self.observability.record(tenant_id, "answer", "failed")
             raise

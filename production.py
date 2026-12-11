@@ -35,6 +35,7 @@ from services import feedback_loop, regression_sets
 from services.ai_evaluation import tuning_recommendations
 from services.prompt_eval import build_prompt_evaluator
 from services.ai_workflow import AIWorkflow, AIWorkflowError
+from services.incident_investigation import investigate
 from services.inference.gateway import dev_providers_allowed
 from services.model_approvals import ModelApprovalConflict, ModelApprovalStore
 from services.model_approval_evidence import (
@@ -119,6 +120,15 @@ class AskAIRequest(BaseModel):
     tenant_id: str = Field(min_length=1, max_length=128)
     query: str = Field(min_length=1, max_length=8_000)
     max_tokens: int = Field(default=512, ge=1, le=4096)
+
+
+class InvestigateIncidentRequest(BaseModel):
+    tenant_id: constr(strict=True, strip_whitespace=True, min_length=1, max_length=128)
+    incident: constr(strict=True, strip_whitespace=True, min_length=1, max_length=8000)
+    max_tokens: int = Field(default=1024, ge=1, le=4096)
+
+    class Config:
+        extra = "forbid"
 
 
 class KnowledgeActionRequest(BaseModel):
@@ -544,6 +554,31 @@ def create_app(
         except AIWorkflowError as exc:
             logger.warning(
                 "AI workflow operation unavailable error_type=%s",
+                type(exc).__name__,
+            )
+            raise HTTPException(status_code=503, detail="AI workflow is unavailable") from exc
+
+    @app.post("/operator/ai/incidents/investigate", tags=["ai-workflows"])
+    async def investigate_incident(
+        request: Request, body: InvestigateIncidentRequest
+    ) -> dict[str, Any]:
+        await authorize(request, body.tenant_id, "operator_read")
+        await authorize(request, body.tenant_id, "ai_generate")
+        try:
+            return investigate(
+                app.state.ai_core, body.tenant_id, body.incident, body.max_tokens
+            )
+        except AIQuotaExceeded as exc:
+            raise HTTPException(
+                status_code=429,
+                detail="AI usage limit exceeded",
+                headers={"Retry-After": str(exc.retry_after_seconds)},
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except AIWorkflowError as exc:
+            logger.warning(
+                "Incident investigation unavailable error_type=%s",
                 type(exc).__name__,
             )
             raise HTTPException(status_code=503, detail="AI workflow is unavailable") from exc

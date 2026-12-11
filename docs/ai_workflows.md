@@ -211,6 +211,38 @@ non-transient ones, so keep the retry count small. Breaker state is per process.
 Ollama and vLLM keep their existing fixed HTTP timeouts. Routers constructed
 directly with `ModelRouter([...])` keep the old no-retry, no-breaker behavior.
 
+## Advisory incident investigation
+
+`POST /operator/ai/incidents/investigate` accepts a tenant ID, an incident
+report, and an optional `max_tokens` (default 1024). It requires both
+`operator_read` and `ai_generate` authorization. For example:
+
+```bash
+curl -X POST http://127.0.0.1:8000/operator/ai/incidents/investigate \
+  -H 'Content-Type: application/json' \
+  -d '{"tenant_id":"team-a","incident":"Database connections are failing."}'
+```
+
+Ingest relevant runbooks and incident evidence through `/ai/knowledge` first.
+The workflow retrieves only that tenant's indexed knowledge and asks the
+configured model for hypotheses, diagnostics, remediation options and risks.
+The response includes retrieved document/chunk identifiers in source-number
+order, usage, numbered references found in the answer (including out-of-range
+references), and the existing lexical grounding check. When no sources are
+retrieved it withholds the generated investigation with status
+`insufficient_evidence`.
+
+This is advisory only: it does not inspect live systems, execute changes, or
+verify that a remedy works. `review_required` is not an approval or a quality
+pass. Retrieved sources may be irrelevant, and the lexical grounding heuristic
+is not a factuality, safety, citation-entailment, or remediation-correctness
+test. It may be disabled by `AEGIS_GROUNDING_MODE=off`. A human must review the
+sources and recommendations before acting. Like other inference requests,
+incident text and retrieved content are sent to the configured provider; do
+not submit secrets or sensitive data without the appropriate provider controls.
+The endpoint uses a dedicated incident prompt rather than the promoted general
+answer template, and shares existing inference quotas and hash-only audit.
+
 ## Operations and scope
 
 The answer endpoint reports per-request tokens, latency, cost, citations, and

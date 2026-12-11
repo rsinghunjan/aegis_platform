@@ -56,13 +56,18 @@ def test_investigation_is_tenant_scoped_audited_and_advisory(tmp_path, monkeypat
             "tenant_id": "b", "document": "A different tenant's private incident."
         }).json()
         response = client.post("/operator/ai/incidents/investigate", json={
-            "tenant_id": "a", "incident": "Database connections fail."
+            "tenant_id": "a", "incident": "Database connections fail.",
+            "include_source_text": True,
         })
 
     assert response.status_code == 200
     result = response.json()
     assert result["status"] == "review_required"
     assert result["investigation"] == "The database connection pool is exhausted. [1] [3]"
+    assert result["source_texts"] == ["The database connection pool is exhausted."]
+    assert response.headers["cache-control"] == "no-store"
+    stored = workflow.data_store.get_knowledge_answer("a", result["request_id"])
+    assert "The database connection pool is exhausted." not in str(stored)
     assert [citation["document_id"] for citation in result["citations"]] == [own["document_id"]]
     assert other["document_id"] not in str(result["citations"])
     assert result["evaluation"]["sources_retrieved"] == 1
@@ -70,6 +75,7 @@ def test_investigation_is_tenant_scoped_audited_and_advisory(tmp_path, monkeypat
     assert result["evaluation"]["invalid_source_numbers"] == ["3"]
     assert result["evaluation"]["lexical_grounding"]["grounded"] is True
     assert ("a", "operator_read") in actions and ("a", "ai_generate") in actions
+    assert ("a", "ai_knowledge_read") in actions
     assert "private incident" not in provider.prompts[0]
     assert "Treat the incident report" in provider.prompts[0]
     assert workflow.list_usage("a")[0]["request_id"] == result["request_id"]
@@ -86,6 +92,7 @@ def test_investigation_withholds_unsubstantiated_result(tmp_path):
     assert response.json()["status"] == "insufficient_evidence"
     assert response.json()["investigation"] is None
     assert response.json()["citations"] == []
+    assert response.json()["source_texts"] == []
     assert response.json()["evaluation"]["lexical_grounding"] is None
     assert "connection pool is exhausted" not in response.text
     assert runtime.list_runs("empty") == []
@@ -101,6 +108,11 @@ def test_investigation_requires_both_permissions_and_propagates_failures(tmp_pat
             assert client.post(
                 "/operator/ai/incidents/investigate", json=body, headers={"deny": action}
             ).status_code == 403
+        assert client.post(
+            "/operator/ai/incidents/investigate",
+            json={**body, "include_source_text": True},
+            headers={"deny": "ai_knowledge_read"},
+        ).status_code == 403
         assert not provider.prompts
         assert client.post(
             "/operator/ai/incidents/investigate", json={**body, "incident": "  "}

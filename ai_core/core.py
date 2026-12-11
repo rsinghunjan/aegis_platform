@@ -61,6 +61,7 @@ class AICore:
     def answer(
         self, tenant_id: str, query: str, max_tokens: int = 512,
         *, prompt_template: str | None = None,
+        include_source_text: bool = False,
     ) -> dict[str, Any]:
         if self.quota is not None and self.quota.enabled:
             try:
@@ -72,11 +73,12 @@ class AICore:
                 raise
         repeated = self.memory.seen_query(tenant_id, query)
         try:
-            if prompt_template is None:
+            if prompt_template is None and not include_source_text:
                 result = self.workflow.answer(tenant_id, query, max_tokens)
             else:
                 result = self.workflow.answer(
-                    tenant_id, query, max_tokens, prompt_template=prompt_template
+                    tenant_id, query, max_tokens, prompt_template=prompt_template,
+                    include_source_text=include_source_text,
                 )
         except AIWorkflowError:
             self.observability.record(tenant_id, "answer", "failed")

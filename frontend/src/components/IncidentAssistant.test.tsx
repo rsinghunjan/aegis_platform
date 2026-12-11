@@ -17,6 +17,7 @@ it("submits a tenant-scoped investigation and shows sources and limitations", as
       status: "review_required",
       investigation: "Possible cause: connection pool exhaustion. [1]",
       citations: [{ document_id: "runbook-1", chunk_index: 2, score: 0.8 }],
+      source_texts: ["Inspect the connection pool."],
       evaluation: {
         sources_retrieved: 1,
         cited_source_numbers: ["1"],
@@ -41,11 +42,14 @@ it("submits a tenant-scoped investigation and shows sources and limitations", as
     "/operator/ai/incidents/investigate",
     expect.objectContaining({
       method: "POST",
-      body: JSON.stringify({ tenant_id: "tenant-a", incident: "Database failures" }),
+      body: JSON.stringify({
+        tenant_id: "tenant-a", incident: "Database failures", include_source_text: true,
+      }),
     }),
   );
   expect(container.textContent).toContain("Possible cause: connection pool exhaustion");
   expect(container.textContent).toContain("Document runbook-1, chunk 2");
+  expect(container.textContent).toContain("Inspect the connection pool.");
   expect(container.textContent).toContain("Out-of-range references: 3");
   expect(container.textContent).toContain("Lexical grounding: not passed");
   expect(container.textContent).toContain("does not verify factual or remediation correctness");
@@ -76,6 +80,35 @@ it("shows missing evidence rather than a recommendation", async () => {
   await act(async () => { container.querySelector("form")!.requestSubmit(); });
   expect(container.textContent).toContain("No sources were retrieved");
   expect(container.textContent).not.toContain("Investigation for human review");
+  await act(async () => { root.unmount(); });
+});
+
+it("loads a separate read-only timeline and labels truncated results", async () => {
+  const fetchMock = vi.fn().mockResolvedValue({
+    ok: true,
+    json: async () => ({
+      namespace: "team-a",
+      collected_at: "2025-01-01T00:05:00+00:00",
+      truncated: true,
+      events: [{ kind: "log", observed_at: "2025-01-01T00:00:02+00:00", summary: "database unavailable" }],
+    }),
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  Object.defineProperty(globalThis, "IS_REACT_ACT_ENVIRONMENT", { value: true, configurable: true });
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  await act(async () => { root.render(<IncidentAssistant tenantId="tenant-a" />); });
+  const button = Array.from(container.querySelectorAll("button")).find(
+    (item) => item.textContent === "Load evidence timeline",
+  )!;
+  await act(async () => { button.click(); });
+  expect(fetchMock).toHaveBeenCalledWith(
+    "/operator/ai/incidents/evidence?tenant_id=tenant-a", expect.any(Object),
+  );
+  expect(container.textContent).toContain("database unavailable");
+  expect(container.textContent).toContain("Results may be truncated");
+  expect(container.textContent).toContain("not sent to the model");
   await act(async () => { root.unmount(); });
 });
 

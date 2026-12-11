@@ -12,6 +12,7 @@ import inspect
 from typing import Any, Callable, Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, constr
 
 from datetime import datetime, timezone
@@ -36,6 +37,7 @@ from services.ai_evaluation import tuning_recommendations
 from services.prompt_eval import build_prompt_evaluator
 from services.ai_workflow import AIWorkflow, AIWorkflowError
 from services.incident_investigation import investigate
+from services.incident_evidence import IncidentEvidenceCollector, IncidentEvidenceError
 from services.inference.gateway import dev_providers_allowed
 from services.model_approvals import ModelApprovalConflict, ModelApprovalStore
 from services.model_approval_evidence import (
@@ -126,6 +128,7 @@ class InvestigateIncidentRequest(BaseModel):
     tenant_id: constr(strict=True, strip_whitespace=True, min_length=1, max_length=128)
     incident: constr(strict=True, strip_whitespace=True, min_length=1, max_length=8000)
     max_tokens: int = Field(default=1024, ge=1, le=4096)
+    include_source_text: bool = False
 
     class Config:
         extra = "forbid"
@@ -218,6 +221,7 @@ def create_app(
     policy_opa_client: Any = None,
     drift_remediation: Any = None,
     model_approval_evidence_resolver: Callable[..., Any] | None = None,
+    incident_evidence_collector: IncidentEvidenceCollector | None = None,
 ) -> FastAPI:
     if model_approval_evidence_resolver is None:
         try:
@@ -558,15 +562,35 @@ def create_app(
             )
             raise HTTPException(status_code=503, detail="AI workflow is unavailable") from exc
 
+    @app.get("/operator/ai/incidents/evidence", tags=["ai-workflows"])
+    async def incident_evidence(
+        request: Request, response: Response,
+        tenant_id: str = Query(min_length=1, max_length=128),
+    ) -> dict[str, Any]:
+        await authorize(request, tenant_id, "operator_read")
+        await authorize(request, tenant_id, "incident_telemetry_read")
+        if incident_evidence_collector is None:
+            raise HTTPException(status_code=503, detail="incident evidence is not configured")
+        try:
+            response.headers["Cache-Control"] = "no-store"
+            return await run_in_threadpool(incident_evidence_collector.collect, tenant_id)
+        except IncidentEvidenceError as exc:
+            logger.warning("Incident evidence unavailable error_type=%s", type(exc).__name__)
+            raise HTTPException(status_code=503, detail="incident evidence is unavailable") from exc
+
     @app.post("/operator/ai/incidents/investigate", tags=["ai-workflows"])
     async def investigate_incident(
-        request: Request, body: InvestigateIncidentRequest
+        request: Request, response: Response, body: InvestigateIncidentRequest
     ) -> dict[str, Any]:
         await authorize(request, body.tenant_id, "operator_read")
         await authorize(request, body.tenant_id, "ai_generate")
+        if body.include_source_text:
+            await authorize(request, body.tenant_id, "ai_knowledge_read")
         try:
+            response.headers["Cache-Control"] = "no-store"
             return investigate(
-                app.state.ai_core, body.tenant_id, body.incident, body.max_tokens
+                app.state.ai_core, body.tenant_id, body.incident, body.max_tokens,
+                include_source_text=body.include_source_text,
             )
         except AIQuotaExceeded as exc:
             raise HTTPException(

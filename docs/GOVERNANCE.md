@@ -50,6 +50,10 @@ and how an operator can inspect the live posture of a running deployment.
   calls `anchor_pending_evidence` when a backend is configured.
 - `GET /operator/agent/evidence-summary` returns the evidence count, hash,
   kinds, anchors, and chain-integrity verdict for a run.
+- `GET /operator/agent/runs/{run_id}/receipt` returns a snapshot only after
+  its exact head is confirmed by the configured external anchor. The built-in
+  backend is trusted to provide append-only records; it does not supply a
+  cryptographic transparency proof or verify real-world action outcomes.
 
 ## 4. Risk-tiered execution and autonomy controls
 

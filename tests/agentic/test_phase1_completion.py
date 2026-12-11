@@ -215,6 +215,56 @@ def test_approval_deny_expiration_and_escalation(tmp_path):
     assert service.pending("tenant-c")[0].escalation_status == "escalated"
 
 
+def test_approved_action_requires_unexpired_approval_at_execution(tmp_path):
+    runtime = make_runtime(tmp_path / "approved-expiry.db")
+    calls = []
+    runtime.register_tool(
+        ToolSpec(name="release", risk_level="high"),
+        lambda payload: calls.append(payload) or {"released": True},
+    )
+    run = runtime.create_run("tenant-a", '{"tool":"release","input":{}}')
+    assert asyncio.run(runtime.execute(run.run_id, "tenant-a"))["status"] == "WAITING_APPROVAL"
+    runtime.approve(run.run_id, "tenant-a", "operator")
+    with runtime.store.sessions() as session:
+        approval = session.scalar(select(ApprovalRow).where(ApprovalRow.run_id == run.run_id))
+        approval.expires_at = _now() - timedelta(seconds=1)
+        session.commit()
+    result = asyncio.run(runtime.resume(run.run_id, "tenant-a"))
+    assert result["status"] == "WAITING_APPROVAL"
+    assert calls == []
+    assert len(runtime.list_approvals("tenant-a", "pending")) == 1
+
+
+def test_approval_invalidated_after_claim_never_invokes_tool(tmp_path):
+    runtime = make_runtime(tmp_path / "approval-race.db")
+    calls = []
+    runtime.register_tool(
+        ToolSpec(name="release", risk_level="high"),
+        lambda payload: calls.append(payload) or {"released": True},
+    )
+    run = runtime.create_run("tenant-a", '{"tool":"release","input":{}}')
+    asyncio.run(runtime.execute(run.run_id, "tenant-a"))
+    runtime.approve(run.run_id, "tenant-a", "operator")
+
+    def invalidate(*_args):
+        with runtime.store.sessions() as session:
+            approval = session.scalar(
+                select(ApprovalRow).where(ApprovalRow.run_id == run.run_id)
+            )
+            approval.expires_at = _now() - timedelta(seconds=1)
+            session.commit()
+
+    runtime._record_ai_decision = invalidate
+    result = asyncio.run(runtime.resume(run.run_id, "tenant-a"))
+    assert result["status"] == "BLOCKED"
+    assert result["reason"] == "approval_expired_or_changed"
+    assert calls == []
+    assert any(
+        item.kind == "approval_invalidated"
+        for item in runtime.list_evidence(run.run_id, "tenant-a")
+    )
+
+
 def test_drift_low_risk_simulation_and_high_risk_approval(tmp_path):
     runtime = make_runtime(tmp_path / "drift-flow.db")
     diagnoses = []

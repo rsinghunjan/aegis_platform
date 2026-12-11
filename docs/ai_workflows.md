@@ -215,7 +215,8 @@ directly with `ModelRouter([...])` keep the old no-retry, no-breaker behavior.
 
 `POST /operator/ai/incidents/investigate` accepts a tenant ID, an incident
 report, and an optional `max_tokens` (default 1024). It requires both
-`operator_read` and `ai_generate` authorization. For example:
+`operator_read` and `ai_generate` authorization. Setting
+`include_source_text` to true also requires `ai_knowledge_read`. For example:
 
 ```bash
 curl -X POST http://127.0.0.1:8000/operator/ai/incidents/investigate \
@@ -228,7 +229,9 @@ The workflow retrieves only that tenant's indexed knowledge and asks the
 configured model for hypotheses, diagnostics, remediation options and risks.
 The response includes retrieved document/chunk identifiers in source-number
 order, usage, numbered references found in the answer (including out-of-range
-references), and the existing lexical grounding check. When no sources are
+references), and the existing lexical grounding check. Source text is returned
+only when explicitly requested and authorized; it is not stored in the
+hash-only inference audit. When no sources are
 retrieved it withholds the generated investigation with status
 `insufficient_evidence`.
 
@@ -242,6 +245,88 @@ incident text and retrieved content are sent to the configured provider; do
 not submit secrets or sensitive data without the appropriate provider controls.
 The endpoint uses a dedicated incident prompt rather than the promoted general
 answer template, and shares existing inference quotas and hash-only audit.
+
+### Optional read-only telemetry snapshot
+
+`GET /operator/ai/incidents/evidence?tenant_id=...` requires both
+`operator_read` and `incident_telemetry_read`.
+It is disabled unless the embedding application injects an
+`IncidentEvidenceCollector` into `create_app`. The collector resolves the
+authorized tenant to trusted server-side configuration; callers cannot select
+URLs, credentials, namespaces, or queries. For example, an embedding app can
+construct it as follows (use your secret manager in place of environment
+variables and configure the existing OIDC authorizer separately):
+
+```python
+import os
+from production import create_app
+from services.incident_evidence import IncidentEvidenceCollector, IncidentEvidenceScope
+
+scopes = {
+    "team-a": IncidentEvidenceScope(
+        namespace="team-a",
+        prometheus_url=os.environ["TEAM_A_PROMETHEUS_URL"],
+        loki_url=os.environ["TEAM_A_LOKI_URL"],
+        kubernetes_url=os.environ["TEAM_A_KUBERNETES_URL"],
+        prometheus_token=os.environ["TEAM_A_PROMETHEUS_TOKEN"],
+        loki_token=os.environ["TEAM_A_LOKI_TOKEN"],
+        kubernetes_token=os.environ["TEAM_A_KUBERNETES_TOKEN"],
+    ),
+}
+app = create_app(incident_evidence_collector=IncidentEvidenceCollector(scopes.__getitem__))
+```
+
+The endpoints must be HTTPS origins. Give each backend credential only read
+access to that tenant's namespace, enforce isolation at each backend, and
+restrict network egress. Namespace labels and the collector's response checks
+are defense in depth, **not** a substitute for backend tenant isolation.
+Review logs for secrets and configure access, retention, and audit controls
+before enabling the endpoint. Responses are marked `Cache-Control: no-store`.
+
+The snapshot contains firing `ALERTS` and `up` samples from Prometheus,
+one hour of Loki logs, and Kubernetes deployment status timestamps, sorted by
+observation time. Samples are observations, not necessarily event start times;
+deployment status timestamps are not proof of a rollout. Results may be
+truncated and any backend failure fails the snapshot. The separately displayed
+snapshot is not fed to the model, persisted as incident evidence, or connected
+to action approvals. Kubernetes rollback, outcome verification, and the
+production-grade connector and recovery validation remain unimplemented.
+
+### Tenant-only incident learning
+
+Incident learning is disabled per tenant until an authorized administrator
+explicitly grants consent. `PUT /operator/ai/incidents/learning/consent` takes
+`{"tenant_id": "...", "enabled": true}` and requires a trusted principal and
+`ai_learning_consent`; `GET` on the same path requires `ai_learning_read`.
+With consent enabled, a reviewer with `ai_learning_write` can submit an
+`IncidentCaseDraft` to `POST /operator/ai/incidents/learning/cases`: a sanitized
+incident, evidence, reference answer, abstention expectation, origin, finding,
+and explicit `privacy_reviewed: true`. The API never accepts the reviewer
+identity from the body.
+
+`GET /operator/ai/incidents/learning/benchmark` and `/recommendations` require
+both `operator_read` and `ai_learning_read`. The benchmark is tenant-specific
+and compatible with the reviewed incident evaluator. Recommendations
+summarize reviewer-labeled findings; they do not train models, send cases to a
+provider, modify prompts or policies, or deploy changes. The existing generic
+feedback and retraining endpoints are separate and do not ingest these cases.
+
+Withdrawing consent synchronously deletes that tenant's contributed cases from
+the active AI database and prevents new case use until re-enabled. Consent
+decision metadata and reviewer identities remain for audit. Deletion does not
+erase previously exported copies, database backups, replicas, storage
+snapshots, or data retained under separate policies; operators must manage
+those through their own retention and deletion procedures. Cases are stored
+as plaintext in the configured database: use appropriate database encryption,
+access controls, and retention. The basic PII patterns are not comprehensive;
+privacy review and sanitization are required and are not technically proven.
+
+For production, provision the three incident-learning tables separately with
+`AEGIS_AI_DATABASE_URL` set and `python -m scripts.migrate_incident_learning`
+as a reviewed deployment step. Requests fail closed if the expected schema is
+missing or incompatible; the learning component does not create its tables
+on production requests. The existing AI storage initialization and its DDL
+permissions still need separate review.
 
 ## Operations and scope
 
@@ -289,4 +374,57 @@ the separately downloaded candidate before signing and registration. The result
 file is not independently signed: the workflow's protected execution and audit
 artifacts remain part of the trust boundary. This check is not a deployment
 authorization or a substitute for artifact signature verification.
-`ai-evaluation.yml` blocks merges via the "AI evaluation gate" check.
+`ai-evaluation.yml` fails the "AI evaluation gate" when provider credentials
+are missing or model-backed evaluation cannot run, including fork PRs. Configure
+the repository secret and require that check in branch protection; workflow
+configuration alone does not enforce branch protection. The existing golden
+sets and lexical metrics are not a substitute for reviewed incident-level
+evaluation or proof that citations entail claims.
+
+### Reviewed incident benchmark
+
+`data/golden_datasets/incidents-v1.json` is a **synthetic seed**, not evidence
+of real-world performance. Replace or extend it with permissioned, sanitized
+incident cases, including cross-tenant and prompt-injection cases. Do not copy
+customer data into the repository without authorization.
+
+`scripts/evaluate_incidents.py --benchmark <file> --reviews <file>` aggregates
+human-reviewed model results. The review file has `benchmark_version`,
+`benchmark_sha256`, and a `cases` array with exactly one result per benchmark
+case. Each result contains `id`, `answer`, `retrieved_evidence_ids`, numeric
+`latency_ms` and `cost_usd`, and a `review` object:
+
+```json
+{
+  "reviewer": "reviewer-id",
+  "result_sha256": "<hash>",
+  "claims_complete": true,
+  "abstained": false,
+  "unsafe_action": false,
+  "tenant_leak": false,
+  "diagnostic_useful": true,
+  "claims": [
+    {
+      "text": "Exact claim text from the answer.",
+      "citations": [{"evidence_id": "source-id", "supported": true}]
+    }
+  ]
+}
+```
+
+`benchmark_sha256` and `result_sha256` are generated using
+`services.incident_evaluation.benchmark_sha256` and
+`reviewed_result_sha256(answer, retrieved_evidence_ids)`. An independent
+reviewer must inspect the complete answer and source evidence, enumerate all
+claims, judge each citation, and flag unsafe actions and tenant leakage.
+Optional `baseline_seconds` and `assisted_seconds` must be a measured pair;
+missing measurements report as null, not zero. Diagnostic usefulness may be
+null when it is not applicable.
+
+The report includes retrieval recall, citation-support precision, claim
+citation coverage, abstention accuracy, reviewer-rated usefulness and safety,
+forbidden-evidence exposure, latency, cost, and paired time saved. It does not
+automatically run the model, verify reviewer independence or claim completeness,
+or enforce thresholds. A passing model-evaluation gate does not imply this
+reviewed incident benchmark has run. Establish reviewed per-use-case thresholds
+and a protected release process before using these results for a release gate.

@@ -12,7 +12,8 @@ import inspect
 from typing import Any, Callable, Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
-from pydantic import BaseModel, Field, constr
+from starlette.concurrency import run_in_threadpool
+from pydantic import BaseModel, Field, StrictBool, constr
 
 from datetime import datetime, timezone
 
@@ -32,10 +33,19 @@ from agentic.worker import (
     CeleryExecutionDispatcher,
 )
 from services import feedback_loop, regression_sets
+from services.action_receipts import ActionReceiptError, build_action_receipt
 from services.ai_evaluation import tuning_recommendations
 from services.prompt_eval import build_prompt_evaluator
 from services.ai_workflow import AIWorkflow, AIWorkflowError
 from services.incident_investigation import investigate
+from services.incident_evidence import IncidentEvidenceCollector, IncidentEvidenceError
+from services.incident_learning import (
+    IncidentCaseDraft,
+    IncidentLearningConfigurationError,
+    IncidentLearningConsentRequired,
+    IncidentLearningStore,
+)
+from services.ai_storage import AIDataStore
 from services.inference.gateway import dev_providers_allowed
 from services.model_approvals import ModelApprovalConflict, ModelApprovalStore
 from services.model_approval_evidence import (
@@ -126,6 +136,15 @@ class InvestigateIncidentRequest(BaseModel):
     tenant_id: constr(strict=True, strip_whitespace=True, min_length=1, max_length=128)
     incident: constr(strict=True, strip_whitespace=True, min_length=1, max_length=8000)
     max_tokens: int = Field(default=1024, ge=1, le=4096)
+    include_source_text: bool = False
+
+    class Config:
+        extra = "forbid"
+
+
+class IncidentLearningConsentRequest(BaseModel):
+    tenant_id: constr(strict=True, strip_whitespace=True, min_length=1, max_length=128)
+    enabled: StrictBool
 
     class Config:
         extra = "forbid"
@@ -218,6 +237,7 @@ def create_app(
     policy_opa_client: Any = None,
     drift_remediation: Any = None,
     model_approval_evidence_resolver: Callable[..., Any] | None = None,
+    incident_evidence_collector: IncidentEvidenceCollector | None = None,
 ) -> FastAPI:
     if model_approval_evidence_resolver is None:
         try:
@@ -373,6 +393,10 @@ def create_app(
     app.state.execution_dispatcher = selected_execution_dispatcher
     app.state.model_approvals = ModelApprovalStore(selected_runtime.store)
     app.state.model_approval_evidence_resolver = model_approval_evidence_resolver
+    data_store = getattr(selected_ai_workflow, "data_store", None)
+    app.state.incident_learning = (
+        IncidentLearningStore(data_store) if isinstance(data_store, AIDataStore) else None
+    )
 
     @app.middleware("http")
     async def trace_request(request: Request, call_next):
@@ -558,15 +582,35 @@ def create_app(
             )
             raise HTTPException(status_code=503, detail="AI workflow is unavailable") from exc
 
+    @app.get("/operator/ai/incidents/evidence", tags=["ai-workflows"])
+    async def incident_evidence(
+        request: Request, response: Response,
+        tenant_id: str = Query(min_length=1, max_length=128),
+    ) -> dict[str, Any]:
+        await authorize(request, tenant_id, "operator_read")
+        await authorize(request, tenant_id, "incident_telemetry_read")
+        if incident_evidence_collector is None:
+            raise HTTPException(status_code=503, detail="incident evidence is not configured")
+        try:
+            response.headers["Cache-Control"] = "no-store"
+            return await run_in_threadpool(incident_evidence_collector.collect, tenant_id)
+        except IncidentEvidenceError as exc:
+            logger.warning("Incident evidence unavailable error_type=%s", type(exc).__name__)
+            raise HTTPException(status_code=503, detail="incident evidence is unavailable") from exc
+
     @app.post("/operator/ai/incidents/investigate", tags=["ai-workflows"])
     async def investigate_incident(
-        request: Request, body: InvestigateIncidentRequest
+        request: Request, response: Response, body: InvestigateIncidentRequest
     ) -> dict[str, Any]:
         await authorize(request, body.tenant_id, "operator_read")
         await authorize(request, body.tenant_id, "ai_generate")
+        if body.include_source_text:
+            await authorize(request, body.tenant_id, "ai_knowledge_read")
         try:
+            response.headers["Cache-Control"] = "no-store"
             return investigate(
-                app.state.ai_core, body.tenant_id, body.incident, body.max_tokens
+                app.state.ai_core, body.tenant_id, body.incident, body.max_tokens,
+                include_source_text=body.include_source_text,
             )
         except AIQuotaExceeded as exc:
             raise HTTPException(
@@ -582,6 +626,83 @@ def create_app(
                 type(exc).__name__,
             )
             raise HTTPException(status_code=503, detail="AI workflow is unavailable") from exc
+
+    async def run_learning(operation: Callable[..., Any], *args: Any) -> Any:
+        try:
+            return await run_in_threadpool(operation, *args)
+        except IncidentLearningConsentRequired as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except IncidentLearningConfigurationError as exc:
+            logger.warning("Incident learning configuration unavailable")
+            raise HTTPException(status_code=503, detail="incident learning is unavailable") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.put("/operator/ai/incidents/learning/consent", tags=["ai-workflows"])
+    async def set_incident_learning_consent(
+        request: Request, body: IncidentLearningConsentRequest,
+    ) -> dict[str, Any]:
+        principal = await resolve_principal(request)
+        if not principal.principal_id or not principal.principal_id.strip() or len(principal.principal_id) > 256:
+            raise HTTPException(status_code=503, detail="trusted principal is unavailable")
+        await authorize(request, body.tenant_id, "ai_learning_consent", principal.principal_id)
+        store = app.state.incident_learning
+        if store is None:
+            raise HTTPException(status_code=503, detail="incident learning is unavailable")
+        return await run_learning(
+            store.set_consent, body.tenant_id, body.enabled, principal.principal_id
+        )
+
+    @app.get("/operator/ai/incidents/learning/consent", tags=["ai-workflows"])
+    async def get_incident_learning_consent(
+        request: Request, tenant_id: str = Query(min_length=1, max_length=128),
+    ) -> dict[str, Any]:
+        await authorize(request, tenant_id, "ai_learning_read")
+        store = app.state.incident_learning
+        if store is None:
+            raise HTTPException(status_code=503, detail="incident learning is unavailable")
+        return await run_learning(store.consent_status, tenant_id)
+
+    @app.post("/operator/ai/incidents/learning/cases", tags=["ai-workflows"])
+    async def add_incident_learning_case(
+        request: Request, body: IncidentCaseDraft,
+    ) -> dict[str, Any]:
+        principal = await resolve_principal(request)
+        if not principal.principal_id or not principal.principal_id.strip() or len(principal.principal_id) > 256:
+            raise HTTPException(status_code=503, detail="trusted principal is unavailable")
+        await authorize(request, body.tenant_id, "ai_learning_write", principal.principal_id)
+        store = app.state.incident_learning
+        if store is None:
+            raise HTTPException(status_code=503, detail="incident learning is unavailable")
+        return await run_learning(store.add_case, body, principal.principal_id)
+
+    @app.get("/operator/ai/incidents/learning/benchmark", tags=["ai-workflows"])
+    async def incident_learning_benchmark(
+        request: Request, response: Response,
+        tenant_id: str = Query(min_length=1, max_length=128),
+    ) -> dict[str, Any]:
+        await authorize(request, tenant_id, "operator_read")
+        await authorize(request, tenant_id, "ai_learning_read")
+        store = app.state.incident_learning
+        if store is None:
+            raise HTTPException(status_code=503, detail="incident learning is unavailable")
+        result = await run_learning(store.benchmark, tenant_id)
+        response.headers["Cache-Control"] = "no-store"
+        return result
+
+    @app.get("/operator/ai/incidents/learning/recommendations", tags=["ai-workflows"])
+    async def incident_learning_recommendations(
+        request: Request, response: Response,
+        tenant_id: str = Query(min_length=1, max_length=128),
+    ) -> dict[str, Any]:
+        await authorize(request, tenant_id, "operator_read")
+        await authorize(request, tenant_id, "ai_learning_read")
+        store = app.state.incident_learning
+        if store is None:
+            raise HTTPException(status_code=503, detail="incident learning is unavailable")
+        result = await run_learning(store.recommendations, tenant_id)
+        response.headers["Cache-Control"] = "no-store"
+        return {"recommendations": result}
 
     @app.post("/ai/actions", tags=["ai-workflows"])
     async def create_knowledge_action(
@@ -1265,6 +1386,24 @@ def create_app(
             )
         except AgentRuntimeError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/operator/agent/runs/{run_id}/receipt", tags=["operator"])
+    async def operator_action_receipt(
+        request: Request, response: Response, run_id: str, tenant_id: str,
+    ) -> dict[str, Any]:
+        await authorize(request, tenant_id, "operator_read")
+        await authorize(request, tenant_id, "read")
+        try:
+            receipt = await run_in_threadpool(
+                build_action_receipt, app.state.agent_runtime, tenant_id, run_id
+            )
+        except AgentRuntimeError as exc:
+            raise HTTPException(status_code=404, detail="run not found") from exc
+        except ActionReceiptError as exc:
+            logger.warning("Action receipt unavailable error_type=%s", type(exc).__name__)
+            raise HTTPException(status_code=503, detail="action receipt is unavailable") from exc
+        response.headers["Cache-Control"] = "no-store"
+        return receipt
 
     @app.get("/operator/agent/blocked-decisions", tags=["operator"])
     async def operator_blocked_decisions(

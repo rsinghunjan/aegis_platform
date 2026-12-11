@@ -19,9 +19,13 @@ INCIDENT_PROMPT = (
 )
 
 
-def investigate(core: AICore, tenant_id: str, incident: str, max_tokens: int) -> dict[str, Any]:
+def investigate(
+    core: AICore, tenant_id: str, incident: str, max_tokens: int,
+    *, include_source_text: bool = False,
+) -> dict[str, Any]:
     result = core.answer(
-        tenant_id, incident, max_tokens, prompt_template=INCIDENT_PROMPT
+        tenant_id, incident, max_tokens, prompt_template=INCIDENT_PROMPT,
+        include_source_text=include_source_text,
     )
     citations = result["citations"]
     grounding = result["grounding"] if citations else None
@@ -36,6 +40,7 @@ def investigate(core: AICore, tenant_id: str, incident: str, max_tokens: int) ->
         "status": "review_required" if citations else "insufficient_evidence",
         "investigation": result["answer"] if citations else None,
         "citations": citations,
+        "source_texts": result.get("source_texts", []),
         "evaluation": {
             "sources_retrieved": len(citations),
             "cited_source_numbers": sorted(references & valid_numbers),

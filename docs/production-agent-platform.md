@@ -99,7 +99,9 @@ for all selected sources and a separate injected resolver is not accepted.
 OIDC requires the verified tenant claim (`AEGIS_OIDC_TENANT_CLAIM`, default
 `tenant_id`) to contain the requested tenant and an exact `aegis:<action>` scope.
 Actions are `read`, `execute`, `approve`, `operator_read`, `ai_knowledge_write`,
-`ai_generate`, `ai_feedback`, `ai_policy_propose`, `model_approval_create`,
+`ai_knowledge_read`, `incident_telemetry_read`, `ai_learning_consent`,
+`ai_learning_write`, `ai_learning_read`, `ai_generate`, `ai_feedback`,
+`ai_policy_propose`, `model_approval_create`,
 `model_approval_read`, and `model_approval_decide`. Scopes apply to every
 tenant in the claim; use tenant-specific tokens or an additional policy source
 when permissions differ by tenant. Configure the identity provider to issue

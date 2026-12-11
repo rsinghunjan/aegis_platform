@@ -84,6 +84,7 @@ export interface IncidentInvestigation {
   status: "review_required" | "insufficient_evidence";
   investigation: string | null;
   citations: AIAnswer["citations"];
+  source_texts: string[];
   evaluation: {
     sources_retrieved: number;
     cited_source_numbers: string[];
@@ -95,6 +96,17 @@ export interface IncidentInvestigation {
       unsupported: string[];
     } | null;
   };
+}
+
+export interface IncidentEvidenceTimeline {
+  collected_at: string;
+  namespace: string;
+  truncated: boolean;
+  events: Array<{
+    kind: "alert" | "metric" | "log" | "deployment";
+    observed_at: string;
+    summary: string;
+  }>;
 }
 
 export interface KnowledgeAction {
@@ -141,8 +153,12 @@ export const aegisApi = {
   investigateIncident: (tenantId: string, incident: string) =>
     request<IncidentInvestigation>("/operator/ai/incidents/investigate", {
       method: "POST",
-      body: JSON.stringify({ tenant_id: tenantId, incident }),
+      body: JSON.stringify({ tenant_id: tenantId, incident, include_source_text: true }),
     }),
+  getIncidentEvidence: (tenantId: string) =>
+    request<IncidentEvidenceTimeline>(
+      `/operator/ai/incidents/evidence?tenant_id=${encodeURIComponent(tenantId)}`,
+    ),
   createKnowledgeAction: (tenantId: string, requestId: string, goal: string, budget: number) =>
     request<{ run_id: string; status: string }>("/ai/actions", {
       method: "POST",

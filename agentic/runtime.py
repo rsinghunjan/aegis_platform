@@ -819,6 +819,7 @@ class AgentRuntime:
                         ),
                         "model": getattr(self.planner, "model", None),
                         "catalog_hash": self.catalog.sha256,
+                        "plan_hash": _hash(row.plan_json),
                     },
                 )
                 session.commit()
@@ -982,6 +983,13 @@ class AgentRuntime:
                     "status": "approved",
                     "step_id": pending.step_id,
                     "tool_name": pending.tool_name,
+                    "approval_id": pending.approval_id,
+                    "plan_hash": pending.plan_hash,
+                    "policy_version": pending.policy_version,
+                    "capability_version": pending.capability_version,
+                    "expires_at_utc": (
+                        pending.expires_at.isoformat() + "Z" if pending.expires_at else None
+                    ),
                 },
             )
             session.commit()
@@ -1583,19 +1591,20 @@ class AgentRuntime:
             active_capability = self._active_capability_version(spec)
             plan_hash = _hash(run.plan_json or {})
             policy_version = self.policy.version
-            approved = bool(
-                session.scalar(
-                    select(ApprovalRow).where(
-                        ApprovalRow.run_id == run_id,
-                        ApprovalRow.tenant_id == tenant_id,
-                        ApprovalRow.step_id == step_id,
-                        ApprovalRow.status == "approved",
-                        ApprovalRow.capability_version == active_capability,
-                        ApprovalRow.plan_hash == plan_hash,
-                        ApprovalRow.policy_version == policy_version,
-                    )
+            approval = session.scalar(
+                select(ApprovalRow).where(
+                    ApprovalRow.run_id == run_id,
+                    ApprovalRow.tenant_id == tenant_id,
+                    ApprovalRow.step_id == step_id,
+                    ApprovalRow.status == "approved",
+                    ApprovalRow.capability_version == active_capability,
+                    ApprovalRow.plan_hash == plan_hash,
+                    ApprovalRow.policy_version == policy_version,
+                    ApprovalRow.expires_at > _now(),
                 )
             )
+            approved = approval is not None
+            approved_id = approval.approval_id if approval is not None else None
             effective_autonomous = autonomous and not approved
             knowledge_action = session.scalar(
                 select(EvidenceRow.evidence_id).where(
@@ -1651,6 +1660,11 @@ class AgentRuntime:
                     "action": action,
                     "reason": reason,
                     "policy_version": self.policy.version,
+                    "plan_hash": plan_hash,
+                    "capability_version": active_capability,
+                    "approval_id": approved_id,
+                    "step_id": step_id,
+                    "tool_name": spec.name,
                     "principal_id": principal_id,
                     "policy_evaluation": policy_evidence,
                 },
@@ -1797,8 +1811,13 @@ class AgentRuntime:
                 "tool_call",
                 {
                     "tool_name": spec.name,
+                    "step_id": step_id,
                     "call_id": call_id,
                     "input_hash": input_hash,
+                    "plan_hash": plan_hash,
+                    "policy_version": policy_version,
+                    "capability_version": active_capability,
+                    "approval_id": approved_id,
                     "sandbox_profile": spec.sandbox_profile,
                     "max_input_bytes": min(
                         spec.max_input_bytes, self.sandbox.max_payload_bytes
@@ -1813,6 +1832,39 @@ class AgentRuntime:
             )
             session.commit()
             self._record_ai_decision(tenant_id, run_id, action, decision.decision_id)
+
+        if approved_id is not None:
+            with self.store.sessions() as session:
+                run = self._owned_run(session, run_id, tenant_id)
+                step = session.get(PlanStepRow, step_id)
+                call = session.get(ToolCallRow, call_id)
+                current = session.scalar(
+                    select(ApprovalRow).where(
+                        ApprovalRow.approval_id == approved_id,
+                        ApprovalRow.run_id == run_id,
+                        ApprovalRow.tenant_id == tenant_id,
+                        ApprovalRow.step_id == step_id,
+                        ApprovalRow.status == "approved",
+                        ApprovalRow.expires_at > _now(),
+                        ApprovalRow.plan_hash == _hash(run.plan_json or {}),
+                        ApprovalRow.policy_version == self.policy.version,
+                        ApprovalRow.capability_version == self._active_capability_version(spec),
+                    )
+                )
+                if current is None:
+                    call.status = "CANCELLED"
+                    call.error = "approval_expired_or_changed"
+                    step.status = "BLOCKED"
+                    step.error = call.error
+                    run.status = "BLOCKED"
+                    run.error = call.error
+                    run.updated_at = _now()
+                    self._add_evidence(
+                        session, run, "approval_invalidated",
+                        {"approval_id": approved_id, "step_id": step_id, "reason": call.error},
+                    )
+                    session.commit()
+                    return {"status": "BLOCKED", "run_id": run_id, "reason": call.error}
 
         try:
             if self._requires_os_sandbox(spec):
@@ -1879,7 +1931,9 @@ class AgentRuntime:
                     "tool_result",
                     {
                         "tool_name": spec.name,
+                        "step_id": step_id,
                         "call_id": call_id,
+                        "input_hash": call.input_hash,
                         "output_hash": output_hash,
                         "verified": True,
                         "estimated_cost": spec.max_cost,

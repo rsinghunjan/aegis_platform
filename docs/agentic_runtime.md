@@ -92,6 +92,11 @@ async handlers are awaited. Both have a configurable timeout.
   callbacks. `create_app(..., approval_notifier=...)` can notify when a new
   request is persisted. A scheduler must invoke expiry/escalation methods; the
   core server does not run a background scheduler.
+- Approved records are rechecked for expiry and matching plan, policy, and
+  capability at execution and immediately before invoking the handler. If
+  they change after a step is claimed, that step is blocked. External
+  controllers must independently recheck authorization at the actual side
+  effect; a control-plane check cannot prevent later distributed races.
 - Approvals are bound to the individual plan step and tool; approving one action
   does not authorize later high-risk actions in the same run.
 - `AEGIS_AUTONOMY_ENABLED=false` blocks autonomous actions globally. A recorded
@@ -233,6 +238,31 @@ compliance policy. The anchor proves that a chain head existed by the anchor
 time; data created or changed after the latest successful anchor is only
 covered at the next interval. A backend and database controlled by the same
 administrator do not provide independent tamper resistance.
+
+### Externally checked action receipts
+
+`GET /operator/agent/runs/{run_id}/receipt?tenant_id=...` requires both
+`operator_read` and `read`. It returns an evidence-chain snapshot only when
+the snapshot contains an action execution and its **exact current head** has
+been verified against the configured external anchor backend. An older
+anchored prefix is insufficient. While the anchor is unavailable or has not
+yet recorded the current head, the endpoint fails closed with `503`.
+
+The JSON receipt contains hash-linked events, tenant/run identifiers, and the
+external anchor proof. A separate verifier with its own trusted backend
+configuration can call `services.action_receipts.verify_action_receipt`;
+never choose the trusted backend from the receipt itself. New approval and
+tool-call evidence binds the approval ID, plan hash, policy version, capability
+version, expiry, step, and input hash. Earlier runs may lack these fields.
+
+The built-in HTTPS backend checks that the complete proof matches the record
+returned by the configured service; it is not a cryptographic inclusion proof
+or a signature. The verifier must trust that independently operated service.
+Receipts cover a snapshot, not freshness after retrieval. Existing event hashes
+do not bind evidence-row timestamps or IDs, so the receipt omits them. A valid
+receipt does not prove that a deployment changed, that the action was safe, or
+that a remedy worked; `tool_result.verified` is runtime output validation, not
+independent operational outcome verification.
 
 Configure storage with `AEGIS_AGENT_DATABASE_URL`; `DATABASE_URL` is accepted
 as a fallback. SQLite is the local default. PostgreSQL deployments must install

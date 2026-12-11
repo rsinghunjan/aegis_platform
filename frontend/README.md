@@ -14,7 +14,9 @@ operational status surrounding agent runs.
   advisory policy suggestions.
 - **Incident Assistant** — submits an incident report for tenant-scoped,
   advisory investigation and displays retrieved source references and checks.
-  It does not inspect live telemetry, validate recommendations, or execute fixes.
+  An optional separate read-only timeline displays configured live telemetry;
+  that telemetry is not used by the investigation. The assistant does not
+  validate recommendations or execute fixes.
 
 ## Development
 
@@ -36,8 +38,11 @@ Operations views use `operator_read` for insights and run monitoring, `read`
 for evidence and approval review, and `approve` for decisions. Approving a
 step does not automatically resume execution. Insight telemetry is bounded and
 may fall back to process-local state if its database is unavailable.
-The incident assistant requires both `operator_read` and `ai_generate`; its
-reports and retrieved knowledge are sent to the configured model provider.
+The incident assistant requires `operator_read`, `ai_generate`, and
+`ai_knowledge_read` to show source text; its reports and retrieved knowledge
+are sent to the configured model provider. The optional timeline requires
+`operator_read`, `incident_telemetry_read`, and an explicitly configured
+tenant-scoped evidence collector; its log data can be sensitive.
 
 ## Build
 

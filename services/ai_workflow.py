@@ -236,6 +236,8 @@ class AIWorkflow:
         query: str,
         max_tokens: int = 512,
         prompt_template: str | None = None,
+        *,
+        include_source_text: bool = False,
     ) -> dict[str, Any]:
         if not query or not query.strip():
             raise ValueError("query must not be empty")
@@ -418,7 +420,7 @@ class AIWorkflow:
         record_ai_request(
             "succeeded", time.perf_counter() - started_at, cost_usd=cost_usd
         )
-        return {
+        response = {
             "request_id": request_id,
             "trace_id": get_trace_id(),
             "answer": answer,
@@ -431,6 +433,9 @@ class AIWorkflow:
             "grounding": grounding,
             "citations": citations,
         }
+        if include_source_text:
+            response["source_texts"] = [chunk.text for chunk in retrieved]
+        return response
 
     def generate(
         self, tenant_id: str, prompt: str, max_tokens: int = 512

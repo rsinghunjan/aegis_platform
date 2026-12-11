@@ -4,8 +4,9 @@ import { ApprovalQueue } from "./components/ApprovalQueue";
 import { EvidenceExplorer } from "./components/EvidenceExplorer";
 import { AnalyticsPanel } from "./components/AnalyticsPanel";
 import { AIWorkbench } from "./components/AIWorkbench";
+import { IncidentAssistant } from "./components/IncidentAssistant";
 
-type Tab = "workflows" | "runs" | "approvals" | "evidence" | "analytics";
+type Tab = "workflows" | "incidents" | "runs" | "approvals" | "evidence" | "analytics";
 
 export default function App() {
   const [tab, setTab] = useState<Tab>("workflows");
@@ -29,6 +30,7 @@ export default function App() {
       <nav>
         <button onClick={() => setTab("runs")}>AI Runs</button>
         <button onClick={() => setTab("workflows")}>AI Workflows</button>
+        <button onClick={() => setTab("incidents")}>Incident Assistant</button>
         <button onClick={() => setTab("approvals")}>Governance</button>
         <button onClick={() => setTab("evidence")}>AI Evidence</button>
         <button onClick={() => setTab("analytics")}>Run Analytics</button>
@@ -36,6 +38,9 @@ export default function App() {
 
       {tab === "workflows" && <AIWorkbench />}
       {tab !== "workflows" && !tenantId.trim() && <p>Enter a tenant ID to load operations.</p>}
+      {tab === "incidents" && tenantId.trim() && (
+        <IncidentAssistant key={tenantId} tenantId={tenantId} />
+      )}
       {tab === "runs" && tenantId.trim() && <RunMonitor key={tenantId} tenantId={tenantId} />}
       {tab === "approvals" && tenantId.trim() && (
         <ApprovalQueue key={tenantId} tenantId={tenantId} onDecisionBusy={setDecisionBusy} />

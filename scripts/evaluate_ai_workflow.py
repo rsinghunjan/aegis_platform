@@ -52,13 +52,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        paths = args.dataset or [
-            ROOT / "data/golden_datasets/ai_workflow.json",
-            ROOT / "data/golden_datasets/regression.json",
-        ]
-        datasets = [load_dataset(path) for path in paths if path.exists()]
-        if not datasets:
-            raise ValueError("no golden dataset found")
+        paths = args.dataset or [ROOT / "data/golden_datasets/ai_workflow.json"]
+        regression = ROOT / "data/golden_datasets/regression.json"
+        if not args.dataset and regression.exists():
+            paths.append(regression)
+        datasets = [load_dataset(path) for path in paths]
         # Merge cases; the strictest threshold per metric wins.
         dataset = {
             "cases": [case for item in datasets for case in item["cases"]],

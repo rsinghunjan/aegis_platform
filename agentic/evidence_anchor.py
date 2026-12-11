@@ -97,7 +97,7 @@ class HttpTransparencyLogBackend:
         stored = self._request("GET", f"/v1/anchors/{quote(anchor_id, safe='')}")
         return (
             isinstance(stored, dict)
-            and stored.get("anchor_id") == anchor_id
+            and stored == proof
             and self._matches(
                 stored,
                 str(proof.get("run_id", "")),

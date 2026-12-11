@@ -112,7 +112,8 @@ def test_http_transparency_log_adapter_round_trip(monkeypatch):
     assert backend.anchor("run-1", "tenant-a", "a" * 64) == receipt
     assert backend.list_anchors("run-1", "tenant-a") == [receipt]
     assert backend.verify(receipt) is True
-    assert len(requests) == 3
+    assert backend.verify({**receipt, "invented": "unverified"}) is False
+    assert len(requests) == 4
     assert all(url.startswith("https://audit.example/") for _, url, _ in requests)
 
 

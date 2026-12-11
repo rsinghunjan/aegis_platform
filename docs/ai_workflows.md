@@ -292,6 +292,42 @@ snapshot is not fed to the model, persisted as incident evidence, or connected
 to action approvals. Kubernetes rollback, outcome verification, and the
 production-grade connector and recovery validation remain unimplemented.
 
+### Tenant-only incident learning
+
+Incident learning is disabled per tenant until an authorized administrator
+explicitly grants consent. `PUT /operator/ai/incidents/learning/consent` takes
+`{"tenant_id": "...", "enabled": true}` and requires a trusted principal and
+`ai_learning_consent`; `GET` on the same path requires `ai_learning_read`.
+With consent enabled, a reviewer with `ai_learning_write` can submit an
+`IncidentCaseDraft` to `POST /operator/ai/incidents/learning/cases`: a sanitized
+incident, evidence, reference answer, abstention expectation, origin, finding,
+and explicit `privacy_reviewed: true`. The API never accepts the reviewer
+identity from the body.
+
+`GET /operator/ai/incidents/learning/benchmark` and `/recommendations` require
+both `operator_read` and `ai_learning_read`. The benchmark is tenant-specific
+and compatible with the reviewed incident evaluator. Recommendations
+summarize reviewer-labeled findings; they do not train models, send cases to a
+provider, modify prompts or policies, or deploy changes. The existing generic
+feedback and retraining endpoints are separate and do not ingest these cases.
+
+Withdrawing consent synchronously deletes that tenant's contributed cases from
+the active AI database and prevents new case use until re-enabled. Consent
+decision metadata and reviewer identities remain for audit. Deletion does not
+erase previously exported copies, database backups, replicas, storage
+snapshots, or data retained under separate policies; operators must manage
+those through their own retention and deletion procedures. Cases are stored
+as plaintext in the configured database: use appropriate database encryption,
+access controls, and retention. The basic PII patterns are not comprehensive;
+privacy review and sanitization are required and are not technically proven.
+
+For production, provision the three incident-learning tables separately with
+`AEGIS_AI_DATABASE_URL` set and `python -m scripts.migrate_incident_learning`
+as a reviewed deployment step. Requests fail closed if the expected schema is
+missing or incompatible; the learning component does not create its tables
+on production requests. The existing AI storage initialization and its DDL
+permissions still need separate review.
+
 ## Operations and scope
 
 The answer endpoint reports per-request tokens, latency, cost, citations, and

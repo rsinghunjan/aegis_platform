@@ -241,6 +241,18 @@ not submit secrets or sensitive data without the appropriate provider controls.
 The endpoint uses a dedicated incident prompt rather than the promoted general
 answer template, and shares existing inference quotas and hash-only audit.
 
+For an investigation with retrieved sources, the incident workbench can create
+a governed action using the investigation's request ID and a goal or JSON plan
+entered by the operator. The server attaches the tenant-scoped stored citations
+and response hash; it does not persist or pass the investigation text to the
+planner. Creating the action does not dispatch it. Queue planning separately,
+review the plan and sources, and approve or deny each tool step before a
+separate resume. A trusted authorizer, principal resolver, dispatcher, worker,
+and matching registered tools are required. The `approve` permission must be
+restricted to authorized human reviewers by the deployment's identity system.
+These controls do not establish that the recommendation or action is correct,
+and do not connect live telemetry or validate the effects of remediation.
+
 ## Operations and scope
 
 The answer endpoint reports per-request tokens, latency, cost, citations, and

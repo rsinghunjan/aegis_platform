@@ -22,9 +22,8 @@ and legacy API integrations are not required to start it.
   optional hosted, local, and accelerator-backed integrations.
 - **RAG and knowledge workflows:** the canonical app exposes tenant-authorized
   document ingestion and retrieval-augmented inference through `/ai/knowledge`
-  and `/ai/answer`. Local hash embeddings and an in-process vector store provide
-  a dependency-light reference; configured OpenAI-compatible inference and
-  OpenAI embeddings are supported options.
+  and `/ai/answer`. Knowledge is stored in SQL, with PostgreSQL/pgvector
+  support; local hash embeddings are a development-only reference.
 - **Agents and multimodal AI:** durable, tool-based agent runs and modular
   multimodal workflows for capabilities such as vision and speech.
 - **Evaluation and operations:** evaluation and drift-monitoring utilities,
@@ -37,17 +36,21 @@ The product is organized around a practical lifecycle: index tenant knowledge
 and query it with an AI provider; create durable agent runs using registered
 capabilities; review approvals and evidence; and operate workloads using the
 existing monitoring, promotion, and deployment integrations. The local
-knowledge index is a development/reference implementation, not durable shared
-production storage. See [`docs/ai_workflows.md`](docs/ai_workflows.md) for setup,
-API examples, and production boundaries.
+SQLite knowledge store is a development/reference implementation; use
+PostgreSQL for shared multi-worker storage. See
+[`docs/ai_workflows.md`](docs/ai_workflows.md) for setup, API examples, and
+production boundaries.
 
 ## Local quickstart
 
 ```bash
 python -m pip install -r requirements-control-plane.txt
+export AEGIS_ALLOW_DEV_PROVIDERS=true
 uvicorn production:app --host 127.0.0.1 --port 8000
 ```
 
+The flag permits the development echo provider and local hash embeddings; do not
+use it in production. Without it, configure a real model provider and embeddings.
 For the OpenAI-compatible inference and embedding adapter, install the
 `ai` extra with `python -m pip install -e '.[ai]'`.
 
@@ -93,7 +96,9 @@ Build and run the container with:
 
 ```bash
 docker build -t aegis-platform .
-docker run --rm -p 8000:8000 -v aegis-data:/data aegis-platform
+docker run --rm -p 8000:8000 -v aegis-data:/data \
+  -e AEGIS_ALLOW_DEV_PROVIDERS=true \
+  -e AEGIS_AI_DATABASE_URL=sqlite:////data/aegis_ai.db aegis-platform
 ```
 
 For an API and agent worker using external production services, see the
@@ -119,11 +124,13 @@ autonomy modes are `disabled`, `advisory`, `supervised`, and
 `autonomous-for-low-risk` (the default). Advisory and supervised modes require
 explicit approval before any execution; autonomous-for-low-risk still requires
 approval for medium/high-risk tools. `AEGIS_AUTONOMY_ENABLED=false` is a global
-kill switch. Approval expiration fails closed. The optional OpenAI-compatible
-planner always validates plans and falls back to deterministic JSON planning.
+kill switch. Approval expiration fails closed. The OpenAI-compatible planner validates plans
+and falls back to deterministic JSON planning.
 The catalog is hash-versioned; signatures require an injected signer. Tool
-handlers are trusted adapters: the sandbox boundary limits payloads/timeouts
-and rejects code-like pure-profile inputs, but is not OS-level isolation.
+handlers are trusted adapters. Low-risk tools run in-process with bounded
+payloads and timeouts, not OS-level isolation. High-risk tools require the
+configured gVisor executor; medium-risk tools may opt in. The sandbox tests use
+a mocked container client and do not establish live isolation.
 Approvals bind to the plan hash, policy version, capability version, and
 tenant/run/step/tool. Optional `aegis_policy` engines are composed deny-on-
 disagreement; unknown or unsatisfied obligations fail closed. Evidence hashes
@@ -147,7 +154,7 @@ bounded idempotent retries, agent feedback evidence, tenant-scoped memory,
 operator read models, and pluggable job/remediation adapters.
 
 **Adapter-backed or optional:** hosted LLM planning and inference, semantic
-embeddings, indexed vector databases for large corpora, cloud deployment, secret
+embeddings, external vector databases, cloud deployment, secret
 managers, external approval systems, promotion/canary systems, and GPU/TPU
 support. The local inference fallback is an echo provider for smoke testing, not
 an AI model. Configure `AEGIS_AI_DATABASE_URL`, provider pricing, and provider
@@ -156,10 +163,11 @@ large model or accelerator packages. The historical multipart prediction route
 is not mounted or production-supported; see the
 [legacy API status and migration guide](docs/legacy_api.md).
 
-The pre-existing Alembic history contains multiple roots and an unresolved
-revision reference. Agent and memory tables therefore use idempotent SQLAlchemy
-schema initialization rather than extending a currently inconsistent migration
-chain.
+The Alembic history is a single chain. Agent startup applies it in development
+and verifies the current revision without upgrading in production. AI knowledge
+storage initializes its own tables separately. See
+[`DB_MIGRATIONS_README.md`](DB_MIGRATIONS_README.md) and the
+[production deployment guide](docs/production-agent-platform.md).
 
 See [`docs/repository-hygiene.md`](docs/repository-hygiene.md) for the
 historical patch/diff artifacts and canonical paths.

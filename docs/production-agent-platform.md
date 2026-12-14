@@ -134,7 +134,10 @@ policy; a configured endpoint alone does not establish a safe policy.
    carry W3C `traceparent`; check that the collector links API and worker spans.
 6. Configure a scheduled PostgreSQL backup to durable object storage, restore it
    into an isolated database, and run migrations and integration checks against
-   the restored copy before relying on the backup.
+   the restored copy before relying on the backup. The PostgreSQL backup and
+   restore CI smoke test exercises a disposable pgvector database and validates
+   restored agent evidence, memory, and tenant-scoped knowledge. It does not test
+   the deployment's backup schedule, object storage, credentials, or recovery time.
 7. Run provider-backed evaluation with explicit evaluation credentials and
    budget limits. Keep feedback-derived changes human-reviewed: the current
    feedback loop proposes candidates and does not automatically alter prompts

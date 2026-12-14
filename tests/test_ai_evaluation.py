@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from services.ai_evaluation import evaluate_dataset, score_answer
-from scripts.evaluate_ai_workflow import load_dataset
+from scripts.evaluate_ai_workflow import load_dataset, main
 
 
 def test_score_answer_measures_facts_grounding_and_citations():
@@ -97,3 +97,25 @@ def test_dataset_rejects_malformed_case(tmp_path):
     )
     with pytest.raises(ValueError, match="invalid golden case"):
         load_dataset(path)
+
+
+def test_evaluation_rejects_missing_requested_dataset(tmp_path, capsys):
+    existing = tmp_path / "existing.json"
+    existing.write_text(
+        json.dumps({
+            "cases": [{
+                "id": "case", "query": "question", "context": "source",
+                "expected_facts": ["source"],
+            }],
+            "thresholds": {
+                "expected_fact_recall": 1.0,
+                "groundedness": 1.0,
+                "citation_coverage": 1.0,
+            },
+        }),
+        encoding="utf-8",
+    )
+    missing = tmp_path / "missing.json"
+
+    assert main(["--dataset", str(existing), "--dataset", str(missing)]) == 1
+    assert "FileNotFoundError" in capsys.readouterr().err

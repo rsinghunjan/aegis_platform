@@ -27,4 +27,4 @@ def verify_database_schema(database_url: str) -> None:
     finally:
         engine.dispose()
     if current != expected:
-        raise RuntimeError("agent database migrations must be applied before production startup")
+        raise RuntimeError("database migrations must be applied before production startup")

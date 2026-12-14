@@ -57,12 +57,12 @@ dependency files remains follow-up work: first map references from CI,
 automation, and subsystem-specific guides, then retire only verified-unused
 variants. This pass intentionally leaves those files unchanged.
 
-The RAG index is currently process-local and volatile. AI answer requests and
-durable agent runs do not yet share one workflow ID, and the model registry,
-feature store, evaluation, and promotion components are not a unified runtime
-pipeline. These are explicit follow-ups; do not infer they are implemented from
-the former patch backlog. Legacy service variants should not be imported as the
-canonical application.
+Knowledge documents and embeddings are SQL-backed; PostgreSQL provides shared
+storage and pgvector indexing. Cited answers can create linked agent actions,
+but the model registry, feature store, evaluation, and promotion components are
+not a unified runtime pipeline. Do not infer integrations from the former patch
+backlog. Legacy service variants should not be imported as the canonical
+application.
 
 ## Canonical paths (AI-native hardening)
 
@@ -73,11 +73,10 @@ Removed numbered/duplicate workflows (`ci2`, `fully_ai_readiness_gate2`, `mlflow
 
 ## Retraining promotion path
 
-`GET /operator/ai/improvements/retraining-manifest` -> reviewer approves the manifest SHA-256 ->
-`promote_model_if_valid_signed.yml` (protected `model-promotion` environment) re-fetches and
-re-verifies the manifest, validates the candidate, signs it (`api/model_signing.py`, fail-closed),
-registers it with the manifest hash as provenance, and verifies the signature. The previous
-`mlflow-training*` example workflows were truncated and non-functional and were removed.
+`GET /operator/ai/improvements/retraining-manifest` produces a hash-only
+manifest. The signed-promotion workflow remains blocked pending trusted
+evaluation, artifact-specific approval, and verified deployment integration;
+see the [production deployment guide](production-agent-platform.md).
 
 ## Known corruption
 

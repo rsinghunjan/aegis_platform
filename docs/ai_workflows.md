@@ -11,6 +11,7 @@ Install and start the control plane:
 
 ```bash
 python -m pip install -r requirements-control-plane.txt
+export AEGIS_ALLOW_DEV_PROVIDERS=true
 uvicorn production:app --host 127.0.0.1 --port 8000
 ```
 
@@ -26,10 +27,10 @@ Production startup requires them. See the [runtime configuration
 reference](agentic_runtime.md#configuration-reference) for required integration
 callbacks and optional environment settings.
 
-Without external credentials, Aegis uses local hash embeddings and an echo
-inference provider. These make the workflow exercisable offline but do not
-provide semantic embeddings or generated answers. Configure one or more
-providers to use the unified inference gateway:
+The development flag permits local hash embeddings and an echo inference
+provider when real providers are unavailable. These do not provide semantic
+embeddings or generated answers. Never use the flag in production. Configure
+one or more providers to use the unified inference gateway:
 
 ```bash
 python -m pip install -e '.[ai]'
@@ -41,21 +42,19 @@ export AEGIS_LLM_BASE_URL='https://api.openai.com/v1'
 export AEGIS_INFERENCE_PROVIDERS='openai,ollama'
 ```
 
-The default provider selection preserves OpenAI-compatible inference when
-credentials and the SDK are available, otherwise it uses the offline echo
-provider. An explicit `AEGIS_INFERENCE_PROVIDERS` list is attempted in order;
-it does not silently add echo. Set provider credentials/base URLs using the
-provider-specific environment variables. The OpenAI-compatible key and base URL
-are also shared with the optional planner. Set `AEGIS_LLM_PLANNER_ENABLED=true`
-to use that planner; otherwise agent planning stays deterministic. For
-model-backed document embeddings, set
-`AEGIS_EMBEDDING_PROVIDER=openai`; the default `local-hash` embedding provider
-is deterministic but not semantically trained. Defaults and all supported
-runtime environment settings are listed in the [runtime configuration
-reference](agentic_runtime.md#configuration-reference).
+With real providers configured, unset `AEGIS_ALLOW_DEV_PROVIDERS` before
+starting the app. The default inference provider is OpenAI-compatible when
+credentials and the SDK are available. An explicit `AEGIS_INFERENCE_PROVIDERS`
+list is attempted in order; it does not silently add echo. Without an available
+real provider or the development flag, startup fails. OpenAI embeddings and LLM
+planning are the defaults outside development; set
+`AEGIS_LLM_PLANNER_ENABLED=false` to use deterministic planning. Local hash
+embeddings are deterministic but not semantically trained. See the [runtime
+configuration reference](agentic_runtime.md#configuration-reference).
 
-Index a tenant document, ask a question, and (when needed) delete the
-tenant-owned document:
+Once a trusted authorizer is configured, index a tenant document, ask a
+question, and (when needed) delete the tenant-owned document. Supply whatever
+authentication that authorizer requires; these examples omit credentials:
 
 ```bash
 curl -X POST http://127.0.0.1:8000/ai/knowledge \
@@ -81,17 +80,16 @@ the default is zero until rates are configured. The tenant-authorized
 `GET /operator/ai/usage?tenant_id=...` endpoint requires the `operator_read`
 action and returns bounded usage records.
 Document metadata and all generated chunks are committed atomically. Ingestion
-serializes quota checks per tenant, with a maximum of 512 indexed chunks per
-tenant. Retrieval streams the requesting tenant's bounded rows and retains only
-the top matches while computing cosine similarity. This SQL implementation is
-intended for modest per-tenant corpora; use a database vector index or another
-`VectorStore` implementation for larger collections.
+serializes quota checks per tenant. SQLite retrieval scans bounded tenant rows;
+PostgreSQL uses pgvector cosine distance and creates an HNSW index. Benchmark
+retrieval quality and capacity for the deployment's corpus and tenant sizes.
 
 The answer response includes provider/model, token and latency signals,
 estimated cost, request ID, and document/chunk citations. Requests are bounded (64,000 document characters,
-8,000 query characters, at most 4,096 output tokens, 100 documents, 256,000
-indexed characters, 512 indexed chunks per tenant, and 100 cached tenant pipeline
-objects per process). Database quotas survive restarts. Storage operations and
+8,000 query characters, at most 4,096 output tokens, and 100 cached tenant
+pipeline objects per process). Default document, character, and chunk quotas
+depend on the database backend and can be configured as described below.
+Database quotas survive restarts. Storage operations and
 retrieval are tenant-filtered; all AI endpoints still require the trusted
 injected tenant authorizer. Configure database backups, access controls, and
 retention for the knowledge and audit tables as part of deployment operations.

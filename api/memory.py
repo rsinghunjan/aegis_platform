@@ -12,7 +12,8 @@ from sqlalchemy import DateTime, Integer, String, Text, delete, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from aegis_db.session import create_sessionmaker
-from aegis_db.migrations import upgrade_database
+from aegis_db.migrations import upgrade_database, verify_database_schema
+from agentic.environment import is_production
 
 logger = logging.getLogger("aegis.memory")
 
@@ -87,18 +88,17 @@ class PersistentConversationMemory:
         self.retention_days = retention_days
         self.summary_fn = summary_fn
         self.retrieval_hook = retrieval_hook
-        self.engine, self.session_factory = create_sessionmaker(
+        memory_database_url = (
             database_url
             or os.getenv("AEGIS_MEMORY_DATABASE_URL")
             or os.getenv("DATABASE_URL")
             or "sqlite:///./aegis_memory.db"
         )
-        upgrade_database(
-            database_url
-            or os.getenv("AEGIS_MEMORY_DATABASE_URL")
-            or os.getenv("DATABASE_URL")
-            or "sqlite:///./aegis_memory.db"
-        )
+        if is_production():
+            verify_database_schema(memory_database_url)
+        else:
+            upgrade_database(memory_database_url)
+        self.engine, self.session_factory = create_sessionmaker(memory_database_url)
 
     def add(self, message: Dict[str, Any]) -> None:
         role = str(message.get("role", "user"))[:32]

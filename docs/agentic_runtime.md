@@ -3,10 +3,11 @@
 `agentic/runtime.py` is the canonical runtime. `Orchestrator` in the repository
 root exposes it to other services. The runtime uses a separate SQLAlchemy
 metadata registry to avoid importing the optional pgvector model definitions.
-`AgentStore.initialize()` applies the repository's Alembic revisions to the
-configured database before reading or writing runtime tables. Run
-`alembic upgrade head` before deploying, especially when the API, agent, and
-memory stores use separate database URLs.
+`AgentStore.initialize()` and `PersistentConversationMemory` apply the
+repository's Alembic revisions in development. In production they check the
+current revision without applying migrations. Run `alembic upgrade head` as a
+separate deployment step, especially when the agent and memory stores use
+separate database URLs.
 
 ## State machine
 

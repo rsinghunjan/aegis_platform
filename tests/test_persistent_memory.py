@@ -1,4 +1,5 @@
 import pytest
+from sqlalchemy import create_engine, inspect
 
 from api.memory import ConversationMemory, PersistentConversationMemory
 
@@ -59,3 +60,30 @@ def test_optional_retrieval_hook_is_scoped_to_tenant_and_session(tmp_path):
     ]
     with pytest.raises(PermissionError):
         memory.retrieve("cross-tenant")
+
+
+def test_production_memory_requires_migrations_without_upgrading(tmp_path, monkeypatch):
+    database_url = f"sqlite:///{tmp_path / 'memory.db'}"
+    for key in ("AEGIS_ENV", "ENVIRONMENT", "ENV", "AEGIS_PRODUCTION"):
+        monkeypatch.delenv(key, raising=False)
+    memory = PersistentConversationMemory("session", "tenant", database_url=database_url)
+    memory.add({"content": "preserved"})
+    memory.engine.dispose()
+
+    monkeypatch.setenv("AEGIS_ENV", "production")
+    monkeypatch.setattr(
+        "api.memory.upgrade_database",
+        lambda *_: pytest.fail("production must not upgrade the memory schema"),
+    )
+    restored = PersistentConversationMemory("session", "tenant", database_url=database_url)
+    assert "preserved" in restored.get_conversation()
+    restored.engine.dispose()
+
+    empty_url = f"sqlite:///{tmp_path / 'empty.db'}"
+    with pytest.raises(RuntimeError, match="migrations must be applied"):
+        PersistentConversationMemory("session", "tenant", database_url=empty_url)
+    engine = create_engine(empty_url)
+    try:
+        assert inspect(engine).get_table_names() == []
+    finally:
+        engine.dispose()

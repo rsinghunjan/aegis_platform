@@ -1,6 +1,10 @@
+import asyncio
+import hashlib
+
 from fastapi.testclient import TestClient
 
-from agentic.runtime import AgentRuntime, AgentStore
+from agentic.runtime import AgentRuntime, AgentStore, DeterministicJSONPlanner, ToolSpec
+from agentic.worker import AgentPrincipal, AgentWorker
 from production import create_app
 from services.ai_storage import AIDataStore
 from services.ai_workflow import AIWorkflow, AIWorkflowError
@@ -116,3 +120,82 @@ def test_investigation_requires_both_permissions_and_propagates_failures(tmp_pat
         response = client.post("/operator/ai/incidents/investigate", json=body)
         assert response.status_code == 503
         assert response.json()["detail"] == "AI workflow is unavailable"
+
+
+def test_incident_action_preserves_provenance_and_requires_approval(tmp_path):
+    workflow = AIWorkflow(
+        inference_router=ModelRouter([IncidentProvider()]),
+        embedding_provider=LocalHashEmbeddingProvider(dimensions=64),
+        data_store=AIDataStore(f"sqlite:///{tmp_path / 'ai.db'}"),
+    )
+    agent_url = f"sqlite:///{tmp_path / 'agent.db'}"
+    api_runtime = AgentRuntime(store=AgentStore(agent_url), planner=DeterministicJSONPlanner())
+    worker_runtime = AgentRuntime(store=AgentStore(agent_url), planner=DeterministicJSONPlanner())
+    calls = []
+    for runtime in (api_runtime, worker_runtime):
+        runtime.register_tool(
+            ToolSpec(name="remediate", risk_level="low"),
+            lambda payload: calls.append(payload) or {"ok": True},
+        )
+
+    class Dispatcher:
+        def __init__(self):
+            self.messages = []
+
+        def dispatch(self, message):
+            self.messages.append(message)
+            return "queued"
+
+    dispatcher = Dispatcher()
+    app = create_app(
+        api_runtime,
+        tenant_authorizer=lambda request, _tenant, action, _actor: (
+            action != request.headers.get("deny")
+        ),
+        principal_resolver=lambda _request: AgentPrincipal(principal_id="reviewer"),
+        execution_dispatcher=dispatcher,
+        ai_workflow=workflow,
+    )
+    worker = AgentWorker(worker_runtime)
+    with TestClient(app) as client:
+        document = client.post(
+            "/ai/knowledge",
+            json={"tenant_id": "a", "document": "The database connection pool is exhausted."},
+        ).json()
+        investigation = client.post(
+            "/operator/ai/incidents/investigate",
+            json={"tenant_id": "a", "incident": "Database connections fail."},
+        ).json()
+        action_body = {
+            "tenant_id": "a",
+            "answer_request_id": investigation["request_id"],
+            "goal": '{"tool":"remediate","input":{"target":"database"}}',
+        }
+        assert client.post("/ai/actions", json=action_body, headers={"deny": "execute"}).status_code == 403
+        assert client.post("/ai/actions", json={**action_body, "tenant_id": "b"}).status_code == 404
+        created = client.post("/ai/actions", json=action_body)
+        assert created.status_code == 200
+        run_id = created.json()["run_id"]
+        action = client.get(f"/ai/actions/{run_id}", params={"tenant_id": "a"}).json()
+        assert action["knowledge"]["request_id"] == investigation["request_id"]
+        assert action["knowledge"]["response_sha256"] == hashlib.sha256(
+            investigation["investigation"].encode()
+        ).hexdigest()
+        assert action["knowledge"]["citations"][0]["document_id"] == document["document_id"]
+        assert not calls and not dispatcher.messages
+
+        assert client.post(f"/agent/runs/{run_id}/execute", json={"tenant_id": "a"}).status_code == 200
+        assert asyncio.run(worker.execute(dispatcher.messages.pop(0)))["status"] == "WAITING_APPROVAL"
+        assert calls == []
+        action = client.get(f"/ai/actions/{run_id}", params={"tenant_id": "a"}).json()
+        approval_id = action["approvals"][0]["approval_id"]
+        decision_url = f"/agent/approvals/{approval_id}/decision"
+        decision = {"tenant_id": "a", "decision": "approve"}
+        assert client.post(decision_url, json=decision, headers={"deny": "approve"}).status_code == 403
+        assert calls == []
+        assert client.post(decision_url, json=decision).status_code == 200
+        assert calls == []
+        assert client.post(f"/agent/runs/{run_id}/resume", json={"tenant_id": "a"}).status_code == 200
+        assert asyncio.run(worker.execute(dispatcher.messages.pop(0)))["status"] == "SUCCEEDED"
+        assert calls == [{"target": "database"}]
+        assert api_runtime.verify_evidence_chain(run_id, "a")["valid"] is True

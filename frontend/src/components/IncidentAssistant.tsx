@@ -1,5 +1,6 @@
 import { FormEvent, useState } from "react";
 import { aegisApi, IncidentInvestigation } from "../api/client";
+import { KnowledgeActionReview } from "./KnowledgeActionReview";
 
 export function IncidentAssistant({ tenantId }: { tenantId: string }) {
   const [incident, setIncident] = useState("");
@@ -26,7 +27,7 @@ export function IncidentAssistant({ tenantId }: { tenantId: string }) {
       <h2>Incident assistant</h2>
       <p>
         Advisory only. Review all evidence and recommendations before acting.
-        This assistant does not inspect live systems or execute changes.
+        Investigation does not inspect live systems or execute changes.
         Do not submit secrets or sensitive data without appropriate provider controls.
       </p>
       <form onSubmit={investigate}>
@@ -75,6 +76,13 @@ export function IncidentAssistant({ tenantId }: { tenantId: string }) {
               : result.evaluation.lexical_grounding.grounded ? "passed" : "not passed"}.
             This heuristic does not verify factual or remediation correctness.
           </p>
+          {result.status === "review_required" && result.citations.length > 0 && (
+            <KnowledgeActionReview
+              key={result.request_id}
+              tenantId={tenantId}
+              requestId={result.request_id}
+            />
+          )}
         </div>
       )}
     </section>
